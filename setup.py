@@ -2,6 +2,7 @@
 
 import os
 import platform
+from pathlib import Path
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
@@ -45,14 +46,30 @@ def MyExtension(name, sources, mod_name, *args, **kwargs):
 
 
 package_data_patterns = ["*.hpp", "*.h", "cpp.pyi"]
+packages = [
+    "fastsafetensors",
+    "fastsafetensors.copier",
+    "fastsafetensors.cpp",
+    "fastsafetensors.frameworks",
+]
+build_options: dict[str, dict[str, str]] = {}
+if os.environ.get("FASTSAFETENSORS_BUILD_STAGING") == "1":
+    staging = Path(__file__).resolve().parent / "fastsafetensors" / "staging"
+    if not (staging / "__init__.py").is_file():
+        raise SystemExit(
+            "FASTSAFETENSORS_BUILD_STAGING=1 requires a source checkout containing "
+            "fastsafetensors/staging; the release sdist does not include staging."
+        )
+    packages += [
+        "fastsafetensors.staging",
+        "fastsafetensors.staging.metadata_ext",
+    ]
+    # setuptools does not remove stale packages from build_lib between builds.
+    build_options = {"build": {"build_base": "build/staging-enabled"}}
 
 setup(
-    packages=[
-        "fastsafetensors",
-        "fastsafetensors.copier",
-        "fastsafetensors.cpp",
-        "fastsafetensors.frameworks",
-    ],
+    packages=packages,
+    options=build_options,
     include_package_data=True,
     package_data={"fastsafetensors.cpp": package_data_patterns},
     ext_modules=[

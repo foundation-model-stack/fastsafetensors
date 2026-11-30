@@ -17,6 +17,7 @@ from .st_types import Device, DType
 
 if TYPE_CHECKING:
     from .allocation import SharedDeviceAllocation
+    from .staging.metadata_ext.spyre import SpyreMetadataExtBeta
 
 
 def init_logger(name: str):
@@ -31,6 +32,10 @@ def set_debug():
 
 def is_debug(logger: logging.Logger) -> bool:
     return logger.isEnabledFor(logging.DEBUG)
+
+
+def staging_enabled() -> bool:
+    return os.environ.get("FASTSAFETENSORS_ENABLE_STAGING") == "1"
 
 
 def is_gpu_found():
@@ -404,6 +409,10 @@ class SafeTensorsMetadata:
                 trailing,
                 src,
             )
+        if staging_enabled():
+            from .staging.metadata_ext import parse_extended_metadata
+
+            self.metadata_ext = parse_extended_metadata(self.metadata)
 
     @classmethod
     def from_buffer(

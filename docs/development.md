@@ -93,3 +93,18 @@ pip install git+https://github.com/foundation-model-stack/fastsafetensors.git
 ```bash
 pip install .
 ```
+
+### Build with experimental staging modules
+
+From a Git checkout, opt in at build time with a regular (non-editable) install:
+
+```bash
+FASTSAFETENSORS_BUILD_STAGING=1 python -m pip install .
+```
+
+Without this flag, `staging` is absent from the installed wheel. Official
+wheels and source distributions (sdists) do not ship `fastsafetensors/staging`;
+the opt-in build requires a checkout with those sources. To enable staging
+integration at runtime, launch your program with `FASTSAFETENSORS_ENABLE_STAGING=1`.
+Running from the checkout or using an editable install may expose the source
+modules directly and is not a way to verify wheel contents.
