@@ -62,6 +62,7 @@ if os.environ.get("FASTSAFETENSORS_BUILD_STAGING") == "1":
         )
     packages += [
         "fastsafetensors.staging",
+        "fastsafetensors.staging.convert",
         "fastsafetensors.staging.metadata_ext",
     ]
     # setuptools does not remove stale packages from build_lib between builds.

@@ -5,6 +5,7 @@ from importlib.util import find_spec
 
 import pytest
 
+from fastsafetensors.common import SafeTensorsMetadata, TensorFrame
 from fastsafetensors.st_types import DType
 
 if find_spec("fastsafetensors.staging") is None:
@@ -15,6 +16,7 @@ from fastsafetensors.staging.metadata_ext import (  # noqa: E402
     parse_extended_metadata,
 )
 from fastsafetensors.staging.metadata_ext.spyre import (  # noqa: E402
+    SafeTensorsMetadataSpyreBeta,
     SpyreMetadataExtBeta,
     SpyreTensorMetadataBeta,
 )
@@ -26,6 +28,56 @@ def _metadata(overrides):
 
 def _envelope(value):
     return {DEVICE_NATIVE_FORMAT_KEY: json.dumps(value)}
+
+
+@pytest.mark.parametrize(
+    "dtype,fields,nbytes",
+    [
+        (DType.BF16, {}, 256),
+        (DType.F16, {"logical_dtype": "F16"}, 256),
+        (DType.F32, {"logical_dtype": "F32", "format": "ieee-fp32"}, 384),
+    ],
+)
+def test_spyre_tensor_metadata_from_original(dtype, fields, nbytes):
+    frame = TensorFrame(DType.F64, [65], [0, 520], [1], [0], False)
+    spec = SpyreTensorMetadataBeta.from_original(frame, dtype)
+
+    assert spec.logical_shape == (65,)
+    assert spec.logical_dtype == dtype
+    assert spec.nbytes == nbytes
+    assert spec.to_dict() == {"logical_shape": [65], **fields}
+    assert SpyreTensorMetadataBeta.from_dict(spec.to_dict()) == spec
+    assert (frame.dtype, frame.shape, frame.data_offsets) == (DType.F64, [65], [0, 520])
+
+
+def test_spyre_metadata_from_original_file(framework):
+    header = {
+        "a": {"dtype": "F32", "shape": [65], "data_offsets": [0, 260]},
+        "b": {"dtype": "BF16", "shape": [2, 3], "data_offsets": [260, 272]},
+    }
+    original = SafeTensorsMetadata(json.dumps(header), 128, 400, framework)
+
+    converted = SafeTensorsMetadataSpyreBeta.from_original(original, DType.F16)
+
+    assert set(converted.tensors) == {"a", "b"}
+    for name, spec in converted.tensors.items():
+        frame = original.tensors[name]
+        assert spec.logical_shape == tuple(header[name]["shape"])
+        assert spec.logical_dtype == DType.F16
+        assert spec.nbytes == 256
+        assert frame.dtype == DType(header[name]["dtype"])
+        assert frame.data_offsets == header[name]["data_offsets"]
+
+
+def test_spyre_shard_metadata_round_trip():
+    tensors = {"w": SpyreTensorMetadataBeta.from_dict({"logical_shape": [65]})}
+
+    metadata = SpyreMetadataExtBeta.metadata(tensors)
+    ext = parse_extended_metadata(metadata)
+
+    assert set(metadata) == {DEVICE_NATIVE_FORMAT_KEY}
+    assert ext is not None
+    assert ext.tensors == tensors
 
 
 def test_spyre_metadata_defaults_and_payload_size():
