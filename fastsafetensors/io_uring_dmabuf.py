@@ -1,0 +1,549 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Minimal io_uring submission layer for DMA-BUF and host fixed buffers.
+
+The dmabuf copier needs three things from the kernel: a ring, a fixed-buffer
+table whose slots can hold a DMA-BUF bound to one target file, and
+``IORING_OP_READ_FIXED`` submissions against those slots. liburing does not
+expose the DMA-BUF registration descriptor yet, so this module talks to the
+raw system calls through ``ctypes``. It deliberately covers nothing else.
+
+The registration ABI is the io_uring DMA-BUF registered-buffer series queued
+for Linux 7.4: ``io_uring_register(IORING_REGISTER_BUFFERS_UPDATE)`` with
+``IORING_RSRC_UPDATE_EXTENDED`` and a descriptor of type
+``IO_REGBUF_TYPE_DMABUF`` that carries the DMA-BUF fd and the file descriptor
+whose device will DMA into it; ``uaddr`` and ``size`` must be zero. A
+``READ_FIXED`` into such a slot addresses the buffer by byte offset from the
+start of the DMA-BUF, not by a user pointer. That series supports raw NVMe
+block devices; reads from ext4 or XFS files need file system support that is
+not upstream yet.
+
+Host memory is registered through the ordinary ``iovec`` update so the same
+ring and the same copier run on a CPU-only host, where the tests live.
+
+The ring is shared with the kernel through ``mmap``. Indices the kernel
+writes are read with acquire loads and indices the kernel reads are written
+with release stores, through helpers in the C++ extension, because plain
+Python memory access does not order them on weakly ordered CPUs such as
+arm64.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import functools
+import mmap
+import os
+import struct
+import threading
+from collections import deque
+from typing import Deque, Dict, List, Optional, Tuple
+
+from . import cpp as fstcpp
+
+# ---------------------------------------------------------------------------
+# UAPI constants (include/uapi/linux/io_uring.h)
+# ---------------------------------------------------------------------------
+_SYS_IO_URING_SETUP = 425
+_SYS_IO_URING_ENTER = 426
+_SYS_IO_URING_REGISTER = 427
+
+IORING_OP_READ_FIXED = 4
+
+IORING_SETUP_CQSIZE = 1 << 3
+
+IORING_ENTER_GETEVENTS = 1 << 0
+
+IORING_OFF_SQ_RING = 0
+IORING_OFF_CQ_RING = 0x8000000
+IORING_OFF_SQES = 0x10000000
+
+IORING_REGISTER_BUFFERS2 = 15
+IORING_REGISTER_BUFFERS_UPDATE = 16
+IORING_RSRC_REGISTER_SPARSE = 1 << 0
+IORING_RSRC_UPDATE_EXTENDED = 1 << 1
+IO_REGBUF_TYPE_DMABUF = 2
+
+IORING_FEAT_SINGLE_MMAP = 1 << 0
+
+_SQE_SIZE = 64
+_CQE_SIZE = 16
+
+
+@functools.lru_cache(maxsize=None)
+def _libc_syscall():
+    """The C library's ``syscall``, opened on first use.
+
+    Importing this module must work where there is no such library, such
+    as on Windows; only creating a ring needs it.
+    """
+    fn = ctypes.CDLL(None, use_errno=True).syscall
+    fn.restype = ctypes.c_long
+    return fn
+
+
+def _syscall(*args) -> int:
+    return _libc_syscall()(*args)
+
+
+def _errno_error(what: str) -> OSError:
+    err = ctypes.get_errno()
+    return OSError(err, f"{what}: {os.strerror(err)}")
+
+
+class _IoUringParams(ctypes.Structure):
+    _fields_ = [
+        ("sq_entries", ctypes.c_uint32),
+        ("cq_entries", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("sq_thread_cpu", ctypes.c_uint32),
+        ("sq_thread_idle", ctypes.c_uint32),
+        ("features", ctypes.c_uint32),
+        ("wq_fd", ctypes.c_uint32),
+        ("resv", ctypes.c_uint32 * 3),
+        # struct io_sqring_offsets
+        ("sq_head", ctypes.c_uint32),
+        ("sq_tail", ctypes.c_uint32),
+        ("sq_ring_mask", ctypes.c_uint32),
+        ("sq_ring_entries", ctypes.c_uint32),
+        ("sq_flags", ctypes.c_uint32),
+        ("sq_dropped", ctypes.c_uint32),
+        ("sq_array", ctypes.c_uint32),
+        ("sq_resv1", ctypes.c_uint32),
+        ("sq_user_addr", ctypes.c_uint64),
+        # struct io_cqring_offsets
+        ("cq_head", ctypes.c_uint32),
+        ("cq_tail", ctypes.c_uint32),
+        ("cq_ring_mask", ctypes.c_uint32),
+        ("cq_ring_entries", ctypes.c_uint32),
+        ("cq_overflow", ctypes.c_uint32),
+        ("cq_cqes", ctypes.c_uint32),
+        ("cq_flags", ctypes.c_uint32),
+        ("cq_resv1", ctypes.c_uint32),
+        ("cq_user_addr", ctypes.c_uint64),
+    ]
+
+
+class _RsrcRegister(ctypes.Structure):
+    _fields_ = [
+        ("nr", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("resv2", ctypes.c_uint64),
+        ("data", ctypes.c_uint64),
+        ("tags", ctypes.c_uint64),
+    ]
+
+
+class _RsrcUpdate2(ctypes.Structure):
+    _fields_ = [
+        ("offset", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("data", ctypes.c_uint64),
+        ("tags", ctypes.c_uint64),
+        ("nr", ctypes.c_uint32),
+        ("resv2", ctypes.c_uint32),
+    ]
+
+
+class _RegbufDesc(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("size", ctypes.c_uint64),
+        ("uaddr", ctypes.c_uint64),
+        ("dmabuf_fd", ctypes.c_int32),
+        ("target_fd", ctypes.c_int32),
+        ("resv", ctypes.c_uint64 * 6),
+    ]
+
+
+class _Iovec(ctypes.Structure):
+    _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+
+def _u32_at(buf: mmap.mmap, off: int) -> int:
+    return struct.unpack_from("=I", buf, off)[0]
+
+
+def _u32_set(buf: mmap.mmap, off: int, value: int) -> None:
+    struct.pack_into("=I", buf, off, value & 0xFFFFFFFF)
+
+
+class IoUring:
+    """One io_uring instance with a sparse fixed-buffer table.
+
+    The ring uses the legacy SQ index array so it runs on every kernel that
+    has ``READ_FIXED``; nothing here needs ``IORING_SETUP_NO_SQARRAY``.
+    Completions are reaped in whatever order the kernel posts them and are
+    keyed by ``user_data``.
+
+    One thread can submit reads while another waits for earlier ones (a
+    loader that reads the next file while the current one is consumed). A
+    lock serializes every access to the rings and the slot table. Only one
+    thread at a time blocks in the kernel for completions, without the lock,
+    so that submitters are not held up; the others sleep on a condition
+    variable. Only that thread reaps while it waits: had another thread
+    reaped the completion it waits for, it could block for one that never
+    comes.
+
+    At most ``max_inflight`` reads are in flight (by default as many as the
+    submission queue holds). Reads beyond that wait in the ring, in the
+    order they were queued, and are issued as earlier ones complete, so
+    queueing a read never blocks.
+    """
+
+    def __init__(
+        self,
+        entries: int = 64,
+        buffer_slots: int = 64,
+        max_inflight: Optional[int] = None,
+    ):
+        if entries <= 0 or buffer_slots <= 0:
+            raise ValueError("entries and buffer_slots must be positive")
+        if max_inflight is not None and max_inflight <= 0:
+            raise ValueError("max_inflight must be positive")
+        params = _IoUringParams()
+        params.flags = IORING_SETUP_CQSIZE
+        params.cq_entries = entries * 2
+        fd = _syscall(_SYS_IO_URING_SETUP, ctypes.c_uint(entries), ctypes.byref(params))
+        if fd < 0:
+            raise _errno_error("io_uring_setup")
+        self.fd = int(fd)
+        self._closed = False
+        try:
+            # sq_entries/cq_entries are counts; the *_ring_entries fields are
+            # offsets of the count inside the ring mapping, not counts.
+            sq_size = params.sq_array + params.sq_entries * 4
+            cq_size = params.cq_cqes + params.cq_entries * _CQE_SIZE
+            if params.features & IORING_FEAT_SINGLE_MMAP:
+                size = max(sq_size, cq_size)
+                self._sq_mm = mmap.mmap(
+                    self.fd,
+                    size,
+                    flags=mmap.MAP_SHARED | mmap.MAP_POPULATE,
+                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                    offset=IORING_OFF_SQ_RING,
+                )
+                self._cq_mm = self._sq_mm
+            else:
+                self._sq_mm = mmap.mmap(
+                    self.fd,
+                    sq_size,
+                    flags=mmap.MAP_SHARED | mmap.MAP_POPULATE,
+                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                    offset=IORING_OFF_SQ_RING,
+                )
+                self._cq_mm = mmap.mmap(
+                    self.fd,
+                    cq_size,
+                    flags=mmap.MAP_SHARED | mmap.MAP_POPULATE,
+                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                    offset=IORING_OFF_CQ_RING,
+                )
+            self._sqes = mmap.mmap(
+                self.fd,
+                params.sq_entries * _SQE_SIZE,
+                flags=mmap.MAP_SHARED | mmap.MAP_POPULATE,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=IORING_OFF_SQES,
+            )
+        except BaseException:
+            os.close(self.fd)
+            raise
+        # The extension's ordered accesses need the mappings' addresses; the
+        # anchors keep the buffers exported until close() drops them.
+        self._sq_anchor: Optional[ctypes.c_char] = ctypes.c_char.from_buffer(
+            self._sq_mm
+        )
+        self._cq_anchor: Optional[ctypes.c_char] = ctypes.c_char.from_buffer(
+            self._cq_mm
+        )
+        self._sq_base = ctypes.addressof(self._sq_anchor)
+        self._cq_base = ctypes.addressof(self._cq_anchor)
+        self._sq_head_off = params.sq_head
+        self._sq_tail_off = params.sq_tail
+        self._sq_mask = _u32_at(self._sq_mm, params.sq_ring_mask)
+        self._sq_array_off = params.sq_array
+        self._sq_entries = params.sq_entries
+        self.max_inflight = min(max_inflight or params.sq_entries, params.sq_entries)
+        self._cq_head_off = params.cq_head
+        self._cq_tail_off = params.cq_tail
+        self._cq_mask = _u32_at(self._cq_mm, params.cq_ring_mask)
+        self._cq_cqes_off = params.cq_cqes
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._waiting = False  # a thread is blocked in the kernel for completions
+        self.pending = 0
+        self.inflight = 0
+        self._completions: Dict[int, int] = {}
+        # Reads not yet issued: (user_data, fd, file_off, slot, buf_addr, length).
+        self._queued: Deque[Tuple[int, int, int, int, int, int]] = deque()
+        self._next_user_data = 1
+        self.buffer_slots = buffer_slots
+        self._free_slots: List[int] = list(range(buffer_slots))
+        self._register_sparse(buffer_slots)
+
+    # -- registration -------------------------------------------------------
+
+    def _register(self, opcode: int, arg, nr_args: int) -> None:
+        rc = _syscall(
+            _SYS_IO_URING_REGISTER,
+            ctypes.c_uint(self.fd),
+            ctypes.c_uint(opcode),
+            arg,
+            ctypes.c_uint(nr_args),
+        )
+        if rc < 0:
+            raise _errno_error(f"io_uring_register(opcode={opcode})")
+
+    def _register_sparse(self, count: int) -> None:
+        reg = _RsrcRegister(nr=count, flags=IORING_RSRC_REGISTER_SPARSE)
+        self._register(IORING_REGISTER_BUFFERS2, ctypes.byref(reg), ctypes.sizeof(reg))
+
+    def _update_slot(self, index: int, data, flags: int) -> None:
+        up = _RsrcUpdate2(
+            offset=index,
+            flags=flags,
+            data=ctypes.addressof(data),
+            tags=0,
+            nr=1,
+            resv2=0,
+        )
+        self._register(
+            IORING_REGISTER_BUFFERS_UPDATE, ctypes.byref(up), ctypes.sizeof(up)
+        )
+
+    def _take_slot(self) -> int:
+        if not self._free_slots:
+            raise RuntimeError("io_uring fixed-buffer table is full")
+        return self._free_slots.pop(0)
+
+    def register_dmabuf(self, dmabuf_fd: int, target_fd: int) -> int:
+        """Bind a DMA-BUF to ``target_fd`` in a free slot and return the slot.
+
+        The kernel sets up the DMA-BUF I/O context for ``target_fd`` here, so
+        a file system or device without DMA-BUF support refuses the
+        registration with ``EOPNOTSUPP``, and a DMA-BUF larger than the
+        kernel accepts is refused with ``EINVAL``. The DMA mapping itself is
+        built on the first read, which can still fail if the device cannot
+        map the buffer.
+        """
+        with self._lock:
+            return self._register_dmabuf(dmabuf_fd, target_fd)
+
+    def _register_dmabuf(self, dmabuf_fd: int, target_fd: int) -> int:
+        index = self._take_slot()
+        desc = _RegbufDesc(
+            type=IO_REGBUF_TYPE_DMABUF,
+            flags=0,
+            size=0,
+            uaddr=0,
+            dmabuf_fd=dmabuf_fd,
+            target_fd=target_fd,
+        )
+        try:
+            self._update_slot(index, desc, IORING_RSRC_UPDATE_EXTENDED)
+        except BaseException:
+            self._free_slots.insert(0, index)
+            raise
+        return index
+
+    def register_host(self, addr: int, length: int) -> int:
+        """Register ``[addr, addr+length)`` of host memory in a free slot."""
+        with self._lock:
+            index = self._take_slot()
+            iov = _Iovec(iov_base=addr, iov_len=length)
+            try:
+                self._update_slot(index, iov, 0)
+            except BaseException:
+                self._free_slots.insert(0, index)
+                raise
+            return index
+
+    def unregister(self, index: int) -> None:
+        """Clear a slot. The caller must have reaped every read that used it."""
+        with self._lock:
+            if not 0 <= index < self.buffer_slots or index in self._free_slots:
+                raise ValueError(f"io_uring buffer slot {index} is not registered")
+            iov = _Iovec(iov_base=None, iov_len=0)
+            self._update_slot(index, iov, 0)
+            self._free_slots.append(index)
+
+    # -- submission ---------------------------------------------------------
+
+    def read_fixed(
+        self, fd: int, file_off: int, slot: int, buf_addr: int, length: int
+    ) -> int:
+        """Queue ``READ_FIXED`` and return its ``user_data`` token.
+
+        ``buf_addr`` is the byte offset into the DMA-BUF for a DMA-BUF slot,
+        or the absolute host address for a host slot. ``submit()`` hands the
+        issued reads to the kernel; ``wait()`` does so as well.
+        """
+        if length <= 0 or length >= 1 << 32:
+            raise ValueError(f"read length {length} out of range")
+        with self._lock:
+            user_data = self._next_user_data
+            self._next_user_data += 1
+            self._queued.append((user_data, fd, file_off, slot, buf_addr, length))
+            self._issue()
+            return user_data
+
+    def _issue(self) -> None:
+        """Move queued reads into the submission queue, within the limit."""
+        queue = self._queued
+        while queue and self.inflight + self.pending < self.max_inflight:
+            self._write_sqe(*queue.popleft())
+
+    def _write_sqe(
+        self,
+        user_data: int,
+        fd: int,
+        file_off: int,
+        slot: int,
+        buf_addr: int,
+        length: int,
+    ) -> None:
+        tail = _u32_at(self._sq_mm, self._sq_tail_off)
+        head = fstcpp.ring_load_acquire(self._sq_base + self._sq_head_off)
+        # max_inflight is at most sq_entries, so the queue cannot be full.
+        assert (tail - head) & 0xFFFFFFFF < self._sq_entries
+        idx = tail & self._sq_mask
+        sqe = struct.pack(
+            "=BBHiQQIIQHHiQQ",
+            IORING_OP_READ_FIXED,  # opcode
+            0,  # flags
+            0,  # ioprio
+            fd,
+            file_off,  # off
+            buf_addr,  # addr
+            length,  # len
+            0,  # rw_flags
+            user_data,
+            slot,  # buf_index
+            0,  # personality
+            0,  # splice_fd_in
+            0,  # addr3
+            0,  # __pad2
+        )
+        assert len(sqe) == _SQE_SIZE
+        self._sqes[idx * _SQE_SIZE : (idx + 1) * _SQE_SIZE] = sqe
+        _u32_set(self._sq_mm, self._sq_array_off + idx * 4, idx)
+        fstcpp.ring_store_release(
+            self._sq_base + self._sq_tail_off, (tail + 1) & 0xFFFFFFFF
+        )
+        self.pending += 1
+
+    def submit(self) -> int:
+        """Hand queued entries to the kernel without waiting for any."""
+        with self._lock:
+            return self._submit_locked()
+
+    def _submit_locked(self) -> int:
+        if self.pending == 0:
+            return 0
+        while True:
+            rc = _syscall(
+                _SYS_IO_URING_ENTER,
+                ctypes.c_uint(self.fd),
+                ctypes.c_uint(self.pending),
+                ctypes.c_uint(0),
+                ctypes.c_uint(0),
+                None,
+                ctypes.c_size_t(0),
+            )
+            if rc >= 0:
+                break
+            if ctypes.get_errno() != errno.EINTR:
+                raise _errno_error("io_uring_enter")
+        self.pending -= int(rc)
+        self.inflight += int(rc)
+        if not self._waiting:
+            self._reap()
+            if self.pending:
+                rc += self._submit_locked()
+        return int(rc)
+
+    def _reap(self) -> None:
+        head = _u32_at(self._cq_mm, self._cq_head_off)
+        tail = fstcpp.ring_load_acquire(self._cq_base + self._cq_tail_off)
+        while head != tail:
+            off = self._cq_cqes_off + (head & self._cq_mask) * _CQE_SIZE
+            user_data, res, _flags = struct.unpack_from("=QiI", self._cq_mm, off)
+            self._completions[user_data] = res
+            self.inflight -= 1
+            head = (head + 1) & 0xFFFFFFFF
+        fstcpp.ring_store_release(self._cq_base + self._cq_head_off, head)
+        self._issue()
+
+    def _wait_until(self, done, what: str) -> None:
+        """Submit what is queued and wait, with the lock held, until ``done()``."""
+        while not done():
+            self._submit_locked()
+            if done():
+                return
+            if self._waiting:
+                # Another thread waits in the kernel and reaps for everyone.
+                self._cond.wait()
+                continue
+            if self.inflight == 0:
+                raise RuntimeError(f"{what}: nothing in flight")
+            self._waiting = True
+            self._lock.release()
+            try:
+                rc = _syscall(
+                    _SYS_IO_URING_ENTER,
+                    ctypes.c_uint(self.fd),
+                    ctypes.c_uint(0),
+                    ctypes.c_uint(1),
+                    ctypes.c_uint(IORING_ENTER_GETEVENTS),
+                    None,
+                    ctypes.c_size_t(0),
+                )
+                err = ctypes.get_errno() if rc < 0 else 0
+            finally:
+                self._lock.acquire()
+                self._waiting = False
+                try:
+                    self._reap()
+                    # Hand over the reads the completions made room for,
+                    # even if this thread is done waiting.
+                    self._submit_locked()
+                finally:
+                    # Wake the other waiters even if the submission failed:
+                    # one of them must take over waiting in the kernel.
+                    self._cond.notify_all()
+            if rc < 0 and err != errno.EINTR:
+                raise OSError(err, f"io_uring_enter(wait): {os.strerror(err)}")
+
+    def wait(self, user_data: int) -> int:
+        """Block until the read ``user_data`` completed and return its result."""
+        with self._lock:
+            self._wait_until(
+                lambda: user_data in self._completions, f"request {user_data}"
+            )
+            return self._completions.pop(user_data)
+
+    # -- teardown -----------------------------------------------------------
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._sq_anchor = self._cq_anchor = None
+        for mm in {
+            id(self._sqes): self._sqes,
+            id(self._sq_mm): self._sq_mm,
+            id(self._cq_mm): self._cq_mm,
+        }.values():
+            try:
+                mm.close()
+            except Exception:
+                pass
+        os.close(self.fd)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
