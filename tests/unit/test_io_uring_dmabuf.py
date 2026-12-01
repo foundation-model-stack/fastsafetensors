@@ -287,3 +287,30 @@ def test_unregister_refuses_a_free_slot():
             ring.unregister(ring.buffer_slots)
     finally:
         ring.close()
+
+
+def test_probe_tells_a_kernel_without_dmabuf_registration(monkeypatch):
+    """EBADF for the invalid fd means the kernel has the series; EINVAL
+    means it rejected the extended update and has not."""
+    import fastsafetensors.io_uring_dmabuf as iud
+
+    try:
+        iud.IoUring(entries=1, buffer_slots=1).close()
+    except OSError as exc:
+        pytest.skip(f"io_uring unavailable: {exc}")
+    for err, want in (
+        (errno.EBADF, None),
+        (errno.EINVAL, "the kernel has no io_uring DMA-BUF registered buffers"),
+    ):
+
+        def refuse(self, dmabuf_fd, target_fd, err=err):
+            raise OSError(err, os.strerror(err))
+
+        monkeypatch.setattr(iud.IoUring, "register_dmabuf", refuse)
+        assert iud.probe_dmabuf_registration() == want
+    monkeypatch.undo()
+    # The real kernel answers one way or the other, never with a crash.
+    assert iud.probe_dmabuf_registration() in (
+        None,
+        "the kernel has no io_uring DMA-BUF registered buffers",
+    )

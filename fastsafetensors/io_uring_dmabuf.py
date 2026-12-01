@@ -5,7 +5,8 @@ The dmabuf copier needs three things from the kernel: a ring, a fixed-buffer
 table whose slots can hold a DMA-BUF bound to one target file, and
 ``IORING_OP_READ_FIXED`` submissions against those slots. liburing does not
 expose the DMA-BUF registration descriptor yet, so this module talks to the
-raw system calls through ``ctypes``. It deliberately covers nothing else.
+raw system calls through ``ctypes``. Device memory and its DMA-BUF export are
+in ``dmabuf_device``.
 
 The registration ABI is that of the io_uring DMA-BUF registered buffers merged
 in Linux 7.4: ``io_uring_register(IORING_REGISTER_BUFFERS_UPDATE)`` with
@@ -67,8 +68,18 @@ IO_REGBUF_TYPE_DMABUF = 2
 
 IORING_FEAT_SINGLE_MMAP = 1 << 0
 
+# Linux 7.4 refuses a DMA-BUF larger than UINT_MAX bytes, because the offset
+# into it travels in a 32-bit bvec field. The ROCm exporter exports the whole
+# driver allocation, which it rounds to 2 MiB, so the largest allocation that
+# stays under the limit is 4 GiB - 2 MiB.
+DMABUF_REGISTER_MAX_BYTES = (1 << 32) - (2 << 20)
+
 _SQE_SIZE = 64
 _CQE_SIZE = 16
+# The system page size; DMA-BUF export and registration take whole pages.
+# mmap.PAGESIZE, unlike os.sysconf, also exists on Windows, where the
+# frameworks import this module too.
+_PAGE = mmap.PAGESIZE
 
 
 @functools.lru_cache(maxsize=None)
@@ -550,3 +561,31 @@ class IoUring:
             self.close()
         except Exception:
             pass
+
+
+def page_size() -> int:
+    """The system page size, the unit of DMA-BUF export and registration."""
+    return _PAGE
+
+
+def probe_dmabuf_registration() -> Optional[str]:
+    """Return why the kernel cannot register DMA-BUFs, or None if it can.
+
+    The probe registers an invalid DMA-BUF fd. A kernel with the io_uring
+    DMA-BUF series reads the descriptor and refuses the fd with ``EBADF``.
+    A kernel without it refuses the extended update itself with ``EINVAL``,
+    the error that would otherwise only show up when the first file is
+    registered.
+    """
+    ring = IoUring(entries=1, buffer_slots=1)
+    try:
+        ring.register_dmabuf(-1, -1)
+    except OSError as exc:
+        if exc.errno == errno.EBADF:
+            return None
+        if exc.errno == errno.EINVAL:
+            return "the kernel has no io_uring DMA-BUF registered buffers"
+        return f"io_uring DMA-BUF registration probe failed: {exc}"
+    finally:
+        ring.close()
+    return "the kernel accepted an invalid DMA-BUF fd"
