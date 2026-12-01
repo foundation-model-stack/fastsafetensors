@@ -1,0 +1,612 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise the dmabuf copier end to end on a CPU device.
+
+On a CPU device the copier registers ordinary host memory with io_uring and
+issues the same READ_FIXED submissions it would issue against a DMA-BUF, so
+the ring, the alignment plan, the request accounting and the tensor views are
+all real. Only the GPU export and the kernel's DMA-BUF binding are out of
+reach here; those run on the GPU host.
+"""
+
+import os
+from contextlib import closing
+
+import pytest
+
+from fastsafetensors import SafeTensorsFileLoader, SingleGroup
+from fastsafetensors.copier import dmabuf as dmabuf_mod
+from fastsafetensors.copier.dmabuf import DmabufFileCopier
+from fastsafetensors.copier.registry import copier_class_of
+from fastsafetensors.io_uring_dmabuf import IoUring
+
+
+def _ring_available() -> bool:
+    try:
+        with closing(IoUring(entries=4, buffer_slots=2)):
+            return True
+    except OSError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _ring_available(), reason="io_uring with sparse fixed buffers unavailable"
+)
+
+
+def _same(framework, fb, name, expect) -> bool:
+    got = fb.get_tensor(name)
+    if tuple(got.shape) != tuple(expect.shape) or got.dtype != expect.dtype:
+        return False
+    return framework.is_equal(fb.get_tensor_wrapped(name), expect)
+
+
+def _reference(framework, path):
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", nogds=True, framework=framework.get_name()
+    )
+    loader.add_filenames({0: [path]})
+    fb = loader.copy_files_to_device()
+    ref = {k: fb.get_tensor(k).clone() for k in fb.key_to_rank_lidx}
+    fb.close()
+    loader.close()
+    return ref
+
+
+def test_dmabuf_selects_copier(framework, fstcpp_log):
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    try:
+        assert copier_class_of(loader.copier_constructor) is DmabufFileCopier
+    finally:
+        loader.close()
+
+
+def _load_and_compare(framework, path):
+    ref = _reference(framework, path)
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [path]})
+    fb = loader.copy_files_to_device()
+    try:
+        assert set(fb.key_to_rank_lidx) == set(ref)
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+    finally:
+        fb.close()
+        loader.close()
+
+
+def test_dmabuf_default_cap_is_large(framework, fstcpp_log, monkeypatch):
+    monkeypatch.delenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", raising=False)
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    try:
+        copier = loader.copier_constructor(None, loader.device, loader.framework)
+        assert copier.register_bytes == (1 << 32) - (2 << 20)
+    finally:
+        loader.close()
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_dmabuf_unsupported_target_falls_back(
+    framework, big_file, fstcpp_log, monkeypatch, strict
+):
+    """A file system without DMA-BUF support refuses the first registration;
+    the copier then reads the file with nogds, or fails in strict mode."""
+    import errno
+
+    calls = []
+    if strict:
+        monkeypatch.setenv("FASTSAFETENSORS_DMABUF_STRICT", "1")
+    else:
+        monkeypatch.delenv("FASTSAFETENSORS_DMABUF_STRICT", raising=False)
+
+    def unsupported(ring, base, length, target_fd, is_device, is_hip, max_bytes):
+        calls.append(max_bytes)
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(dmabuf_mod, "register_destination", unsupported)
+    if strict:
+        with pytest.raises(RuntimeError, match="not supported"):
+            _load_and_compare(framework, big_file)
+    else:
+        _load_and_compare(framework, big_file)
+    assert len(calls) == 1
+
+
+def test_dmabuf_refused_export_fails_in_strict_mode(
+    framework, big_file, fstcpp_log, monkeypatch
+):
+    """A refused export (RuntimeError, e.g. CUresult 801) names its cause."""
+    calls = []
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_STRICT", "1")
+
+    def refused(ring, base, length, target_fd, is_device, is_hip, max_bytes):
+        calls.append(max_bytes)
+        raise RuntimeError("cuMemGetHandleForAddressRange failed: CUresult 801")
+
+    monkeypatch.setattr(dmabuf_mod, "register_destination", refused)
+    with pytest.raises(RuntimeError, match="CUresult 801"):
+        _load_and_compare(framework, big_file)
+    assert len(calls) == 1
+
+
+def test_dmabuf_registers_whole_pages_of_a_large_page_host(
+    framework, big_file, fstcpp_log, monkeypatch
+):
+    """With 64 KiB system pages, as on many arm64 servers, every registered
+    range starts and ends on a page, and the load does not fall back."""
+    import fastsafetensors.io_uring_dmabuf as iud
+
+    page = 64 * 1024
+    monkeypatch.setattr(iud, "_PAGE", page)
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_STRICT", "1")
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(256 * 1024))
+    real = dmabuf_mod.register_destination
+    ranges = []
+
+    def record(ring, base, length, *args, **kwargs):
+        ranges.append((base, length))
+        return real(ring, base, length, *args, **kwargs)
+
+    monkeypatch.setattr(dmabuf_mod, "register_destination", record)
+    _load_and_compare(framework, big_file)
+    assert ranges
+    assert all(base % page == 0 and length % page == 0 for base, length in ranges)
+
+
+def test_dmabuf_loads_a_file_of_only_empty_tensors(framework, tmp_dir, fstcpp_log):
+    """Zero-length tensors need no reads, but they are still returned."""
+    import torch
+    from safetensors.torch import save_file
+
+    path = os.path.join(tmp_dir, "empty-only.safetensors")
+    save_file(
+        {
+            "a": torch.empty(0, dtype=torch.bfloat16),
+            "b": torch.empty((3, 0), dtype=torch.float32),
+        },
+        path,
+    )
+    _load_and_compare(framework, path)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_dmabuf_kernel_without_registration_falls_back_up_front(
+    framework, monkeypatch, strict
+):
+    """A GPU load on a kernel without the io_uring DMA-BUF series selects
+    nogds when the loader is built, before anything is allocated."""
+    from fastsafetensors.st_types import Device, DeviceType
+
+    if strict:
+        monkeypatch.setenv("FASTSAFETENSORS_DMABUF_STRICT", "1")
+    else:
+        monkeypatch.delenv("FASTSAFETENSORS_DMABUF_STRICT", raising=False)
+    reason = "the kernel has no io_uring DMA-BUF registered buffers"
+    monkeypatch.setattr(dmabuf_mod, "is_gpu_found", lambda: True)
+    monkeypatch.setattr(dmabuf_mod.fstcpp, "is_hip_found", lambda: True)
+    monkeypatch.setattr(dmabuf_mod, "probe_dmabuf_registration", lambda: reason)
+    device = Device(type=DeviceType.GPU, index=0)
+    if strict:
+        with pytest.raises(RuntimeError, match=reason):
+            dmabuf_mod.init_and_check_dmabuf(device)
+    else:
+        with pytest.warns(UserWarning, match=reason):
+            assert dmabuf_mod.init_and_check_dmabuf(device) is False
+
+
+def test_dmabuf_failed_views_free_every_piece(framework, big_file, monkeypatch):
+    """When building the views fails, the pieces not yet viewed are freed."""
+    from fastsafetensors.common import SafeTensorsMetadata
+
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(16 * 1024))
+    real_get = SafeTensorsMetadata._get_tensors
+    calls = []
+
+    def get_tensors(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("injected view failure")
+        return real_get(self, *args, **kwargs)
+
+    monkeypatch.setattr(SafeTensorsMetadata, "_get_tensors", get_tensors)
+    before = framework.get_mem_used()
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [big_file]})
+    try:
+        with pytest.raises(RuntimeError, match="injected view failure"):
+            loader.copy_files_to_device()
+    finally:
+        loader.close()
+    assert framework.get_mem_used() == before
+
+
+def test_dmabuf_full_file_matches_nogds(framework, input_files, fstcpp_log):
+    ref = _reference(framework, input_files[0])
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [input_files[0]]})
+    fb = loader.copy_files_to_device()
+    try:
+        assert set(fb.key_to_rank_lidx) == set(ref)
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+    finally:
+        fb.close()
+        loader.close()
+
+
+def test_dmabuf_small_io_size_splits_requests(
+    framework, input_files, monkeypatch, fstcpp_log
+):
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_IO_BYTES", "4096")
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_QUEUE_DEPTH", "3")
+    ref = _reference(framework, input_files[0])
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [input_files[0]]})
+    fb = loader.copy_files_to_device()
+    try:
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+    finally:
+        fb.close()
+        loader.close()
+
+
+def test_dmabuf_tensor_filter_reads_subset(framework, input_files, fstcpp_log):
+    ref = _reference(framework, input_files[0])
+    keep = sorted(ref)[: max(1, len(ref) // 2)]
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [input_files[0]]})
+    loader.set_tensor_filter(lambda n: n in keep)
+    fb = loader.copy_files_to_device()
+    try:
+        for name in keep:
+            assert _same(framework, fb, name, ref[name]), name
+    finally:
+        fb.close()
+        loader.close()
+
+
+def test_dmabuf_strict_refuses_unopenable_file(
+    framework, input_files, tmp_dir, monkeypatch, fstcpp_log
+):
+    """A read failure must surface, not silently hand back garbage."""
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_STRICT", "1")
+    monkeypatch.setenv("FASTSAFETENSORS_ODIRECT", "0")
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [input_files[0]]})
+    original = dmabuf_mod.register_destination
+
+    def refuse(*args, **kwargs):
+        raise OSError(95, "injected EOPNOTSUPP")
+
+    monkeypatch.setattr(dmabuf_mod, "register_destination", refuse)
+    try:
+        with pytest.raises(RuntimeError, match="no DMA-BUF I/O support"):
+            loader.copy_files_to_device()
+    finally:
+        monkeypatch.setattr(dmabuf_mod, "register_destination", original)
+        loader.close()
+
+
+def test_dmabuf_falls_back_to_nogds_when_not_strict(
+    framework, input_files, monkeypatch, fstcpp_log
+):
+    monkeypatch.delenv("FASTSAFETENSORS_DMABUF_STRICT", raising=False)
+    ref = _reference(framework, input_files[0])
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [input_files[0]]})
+
+    def refuse(*args, **kwargs):
+        raise OSError(95, "injected EOPNOTSUPP")
+
+    monkeypatch.setattr(dmabuf_mod, "register_destination", refuse)
+    fb = loader.copy_files_to_device()
+    try:
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+    finally:
+        fb.close()
+        loader.close()
+
+
+def test_dmabuf_config_extension_keeps_copier_type():
+    out = SafeTensorsFileLoader.process_extension_config({"copier_type": "dmabuf"})
+    assert out == {"copier_type": "dmabuf"}
+
+
+def _load_all(framework, path):
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [path]})
+    fb = loader.copy_files_to_device()
+    return loader, fb
+
+
+@pytest.fixture
+def big_file(tmp_dir):
+    """A shard whose tensors straddle a 16 KiB registration cap: two tensors
+    above the cap (staged), small ones between them, and a zero-length one."""
+    import torch
+    from safetensors.torch import save_file
+
+    torch.manual_seed(7)
+    tensors = {
+        "a.big": torch.randn(40 * 1024 // 2, dtype=torch.bfloat16),
+        "b.small": torch.randn(3 * 1024 // 2, dtype=torch.bfloat16),
+        "c.small": torch.randn(2 * 1024 // 2, dtype=torch.bfloat16),
+        "d.empty": torch.empty(0, dtype=torch.bfloat16),
+        "e.big": torch.randn(20 * 1024 // 4, dtype=torch.float32),
+        "f.tail": torch.randn(1000 // 2, dtype=torch.bfloat16),
+    }
+    path = os.path.join(tmp_dir, "cap-fixture.safetensors")
+    save_file(tensors, path)
+    return path
+
+
+def test_dmabuf_small_cap_splits_into_pieces(
+    framework, big_file, monkeypatch, fstcpp_log
+):
+    """A tiny registration cap forces several pieces and an oversize tensor
+    staged through extra registered buffers, all on the CPU path."""
+    import gc
+
+    from fastsafetensors import live_allocation_count
+    from fastsafetensors.common import SafeTensorsMetadata
+
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(16 * 1024))
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_IO_BYTES", str(8 * 1024))
+    meta = SafeTensorsMetadata.from_file(big_file, framework)
+    sizes = [f.data_offsets[1] - f.data_offsets[0] for f in meta.tensors.values()]
+    assert max(sizes) > 12 * 1024, "fixture must hold a tensor above the cap"
+    ref = _reference(framework, big_file)
+    # Collect garbage left by earlier tests so their late frees cannot
+    # move the global allocation count while this test reads it.
+    gc.collect()
+    before = live_allocation_count()
+    submitted = []
+    original = DmabufFileCopier._submit_piece
+
+    def spy(self, piece):
+        submitted.append((piece.oversize, len(piece.names)))
+        return original(self, piece)
+
+    monkeypatch.setattr(DmabufFileCopier, "_submit_piece", spy)
+    loader, fb = _load_all(framework, big_file)
+    try:
+        assert len(submitted) >= 3
+        assert any(oversize for oversize, _ in submitted), "no staged piece"
+        assert any(not oversize for oversize, _ in submitted), "no direct piece"
+        assert set(fb.key_to_rank_lidx) == set(ref)
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+        # every piece beyond the first is a live allocation of its own
+        assert live_allocation_count() > before + 1
+        keep = fb.get_tensor(sorted(ref)[0]).clone()
+    finally:
+        fb.close()
+        loader.close()
+    import gc
+
+    gc.collect()
+    assert live_allocation_count() == before
+    assert keep is not None
+
+
+def test_dmabuf_small_cap_with_tensor_filter(
+    framework, big_file, monkeypatch, fstcpp_log
+):
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(16 * 1024))
+    ref = _reference(framework, big_file)
+    keep = sorted(ref)[1::2]
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [big_file]})
+    loader.set_tensor_filter(lambda n: n in keep)
+    fb = loader.copy_files_to_device()
+    try:
+        for name in keep:
+            assert _same(framework, fb, name, ref[name]), name
+    finally:
+        fb.close()
+        loader.close()
+
+
+def test_dmabuf_parallel_loader_chunked(framework, big_file, monkeypatch, fstcpp_log):
+    """ParallelLoader sub-file chunking drives set_chunk on the copier."""
+    from fastsafetensors import ParallelLoader
+    from fastsafetensors.common import SafeTensorsMetadata
+
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(16 * 1024))
+    ref = _reference(framework, big_file)
+    meta = SafeTensorsMetadata.from_file(big_file, framework)
+    largest = max(f.data_offsets[1] - f.data_offsets[0] for f in meta.tensors.values())
+    pl = ParallelLoader(
+        pg=None,
+        hf_weights_files=[big_file],
+        device="cpu",
+        copier_type="dmabuf",
+        use_tqdm_on_load=False,
+        max_batch_bytes=largest + 4096,
+        framework=framework.get_name(),
+    )
+    seen = {}
+    try:
+        for name, tensor in pl.iterate_weights():
+            seen[name] = tensor
+    finally:
+        pl.close()
+    assert set(seen) == set(ref)
+    import torch
+
+    for name, expect in ref.items():
+        assert torch.equal(seen[name], expect), name
+
+
+def test_dmabuf_many_reads_wrap_the_ring(framework, big_file, monkeypatch, fstcpp_log):
+    """More reads than the ring holds at once: the submission queue wraps and
+    the fixed-buffer index array is addressed past its first entries."""
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_IO_BYTES", "4096")
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_QUEUE_DEPTH", "4")
+    ref = _reference(framework, big_file)
+    assert os.path.getsize(big_file) > 16 * 4096
+    loader, fb = _load_all(framework, big_file)
+    try:
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+    finally:
+        fb.close()
+        loader.close()
+
+
+def _pad_header(path, data_mod):
+    """Pad the header with spaces so tensor data starts at ``data_mod``
+    modulo 4 KiB, as a file with an unpadded header would."""
+    import struct
+
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        header = f.read(n)
+        body = f.read()
+    pad = (data_mod - 8 - n) % 4096
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", n + pad) + header + b" " * pad + body)
+
+
+@pytest.fixture
+def misaligned_file(tmp_dir):
+    """Tensor data at byte 280 modulo 4 KiB (8 modulo 16), with tensors at
+    page, 16-byte and odd offsets inside the data section and one tensor
+    above a 16 KiB registration cap."""
+    import torch
+    from safetensors.torch import save_file
+
+    torch.manual_seed(11)
+    tensors = {
+        "a.page": torch.randn(4096 // 2, dtype=torch.bfloat16),
+        "b.big": torch.randn(40 * 1024 // 2, dtype=torch.bfloat16),
+        "c.odd": torch.randint(0, 255, (9,), dtype=torch.uint8),
+        "d.after_odd": torch.randn(3 * 1024 // 4, dtype=torch.float32),
+        "e.empty": torch.empty(0, dtype=torch.bfloat16),
+        "f.tail": torch.randn(1000 // 2, dtype=torch.bfloat16),
+    }
+    path = os.path.join(tmp_dir, "misaligned.safetensors")
+    save_file(tensors, path)
+    _pad_header(path, 280)
+    return path
+
+
+def test_dmabuf_keeps_file_offsets(framework, misaligned_file, fstcpp_log):
+    """Data stays at the file's offsets modulo 4 KiB, as the reads placed
+    it, and every value still matches the nogds reader."""
+    from fastsafetensors.common import SafeTensorsMetadata
+
+    meta = SafeTensorsMetadata.from_file(misaligned_file, framework)
+    ref = _reference(framework, misaligned_file)
+    loader, fb = _load_all(framework, misaligned_file)
+    try:
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+            if expect.numel() == 0:
+                continue
+            ptr = fb.get_tensor(name).data_ptr()
+            start = meta.header_length + meta.tensors[name].data_offsets[0]
+            assert ptr % 4096 == start % 4096, name
+    finally:
+        fb.close()
+        loader.close()
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_dmabuf_gpu_without_export_support_falls_back_up_front(
+    framework, monkeypatch, strict
+):
+    """A GPU whose driver reports no DMA-BUF export never reaches the export."""
+    from fastsafetensors.st_types import Device, DeviceType
+
+    if strict:
+        monkeypatch.setenv("FASTSAFETENSORS_DMABUF_STRICT", "1")
+    else:
+        monkeypatch.delenv("FASTSAFETENSORS_DMABUF_STRICT", raising=False)
+    monkeypatch.setattr(dmabuf_mod, "is_gpu_found", lambda: True)
+    monkeypatch.setattr(dmabuf_mod.fstcpp, "is_hip_found", lambda: False)
+    asked = []
+
+    def unsupported(index):
+        asked.append(index)
+        return False
+
+    monkeypatch.setattr(dmabuf_mod, "cuda_dmabuf_supported", unsupported)
+    monkeypatch.setattr(
+        dmabuf_mod, "_new_ring", lambda depth: pytest.fail("ring set up")
+    )
+    device = Device(type=DeviceType.CUDA, index=1)
+    if strict:
+        with pytest.raises(RuntimeError, match="DMA_BUF_SUPPORTED is 0"):
+            dmabuf_mod.init_and_check_dmabuf(device, framework=framework)
+    else:
+        with pytest.warns(UserWarning, match="DMA_BUF_SUPPORTED is 0"):
+            assert not dmabuf_mod.init_and_check_dmabuf(device, framework=framework)
+    assert asked == [1]
+
+
+def test_dmabuf_missing_cuda_driver_falls_back(framework, monkeypatch):
+    from fastsafetensors.st_types import Device, DeviceType
+
+    monkeypatch.delenv("FASTSAFETENSORS_DMABUF_STRICT", raising=False)
+    monkeypatch.setattr(dmabuf_mod, "is_gpu_found", lambda: True)
+    monkeypatch.setattr(dmabuf_mod.fstcpp, "is_hip_found", lambda: False)
+
+    def no_driver(index):
+        raise OSError("libcuda.so.1: cannot open shared object file")
+
+    monkeypatch.setattr(dmabuf_mod, "cuda_dmabuf_supported", no_driver)
+    with pytest.warns(UserWarning, match="CUDA driver unavailable"):
+        assert not dmabuf_mod.init_and_check_dmabuf(
+            Device(type=DeviceType.CUDA), framework=framework
+        )
+
+
+def test_dmabuf_io_uring_refusal_falls_back(framework, monkeypatch):
+    from fastsafetensors.st_types import Device, DeviceType
+
+    monkeypatch.delenv("FASTSAFETENSORS_DMABUF_STRICT", raising=False)
+
+    def refuse(depth):
+        raise OSError(1, "io_uring disabled")
+
+    monkeypatch.setattr(dmabuf_mod, "_new_ring", refuse)
+    with pytest.warns(UserWarning, match="io_uring setup failed"):
+        assert not dmabuf_mod.init_and_check_dmabuf(
+            Device(type=DeviceType.CPU), framework=framework
+        )
+
+
+def test_select_copier_replaces_unavailable_dmabuf_with_nogds(framework, monkeypatch):
+    from fastsafetensors.copier import registry
+    from fastsafetensors.st_types import Device, DeviceType
+
+    monkeypatch.setitem(
+        registry._copier_init_checks, "dmabuf", lambda device, **kwargs: False
+    )
+    device = Device(type=DeviceType.CPU)
+    assert registry.select_copier("dmabuf", device, framework=framework) == "nogds"
