@@ -2,194 +2,107 @@
 
 import json
 from dataclasses import dataclass
-from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Mapping
+from math import prod
+from typing import ClassVar, Mapping
 
-from ...st_types import DType
-
-if TYPE_CHECKING:
-    from ...common import SafeTensorsMetadata, TensorFrame
+from ...common import TensorFrame
+from ...st_types import DTYPE_SIZES, DType
 
 
 @dataclass(frozen=True)
-class SpyreTensorMetadataBeta:
-    _FORMATS: ClassVar[Mapping[DType, tuple[str, int]]] = MappingProxyType(
-        {
-            DType.BF16: ("dlfloat16", 64),
-            DType.F16: ("dlfloat16", 64),
-            DType.F32: ("ieee-fp32", 32),
-            DType.I32: ("int32", 32),
-        }
-    )
-    _MAX_RANK: ClassVar[int] = 16
-    _MAX_EXTENT: ClassVar[int] = (1 << 31) - 1
-    _MAX_TENSOR_BYTES: ClassVar[int] = 4 << 30
-
-    logical_shape: tuple[int, ...]
+class SpyreBetaTensorExt:
+    logical_shape: list[int]
     logical_dtype: DType
-    format: str
-    nbytes: int
+    physical_nbytes: int
+
+    def to_ext_desc(self) -> dict[str, list[int] | str]:
+        return {
+            "logical_shape": self.logical_shape,
+            "logical_dtype": self.logical_dtype.value,
+            # "physical_nbytes": self.physical_nbytes, # not needed: can be derived from shape/dtype
+        }
 
     @staticmethod
-    def from_original(frame: "TensorFrame", dtype: DType) -> "SpyreTensorMetadataBeta":
-        """Describe the Spyre representation of a dense tensor after casting."""
-        supported = SpyreTensorMetadataBeta._FORMATS.get(dtype)
-        if supported is None:
-            raise ValueError("unsupported Spyre dtype and format combination")
-        if DType.I32 in (frame.dtype, dtype):
-            if frame.dtype != dtype:
-                raise ValueError(
-                    "I32 conversion requires both input and output to be I32"
-                )
-        elif frame.dtype not in {DType.F16, DType.BF16, DType.F32, DType.F64}:
+    def _calc_physical_nbytes(logical_shape: list[int], logical_dtype: DType) -> int:
+        if not logical_shape:
+            return 128
+        if any(type(extent) is not int or extent <= 0 for extent in logical_shape):
+            raise ValueError("logical_shape extents must be positive integers")
+        lanes = 128 // int(DTYPE_SIZES[logical_dtype])
+        sticks = (logical_shape[-1] + lanes - 1) // lanes
+        return 128 * prod(logical_shape[:-1]) * sticks
+
+    @staticmethod
+    def from_extended(frame: TensorFrame, ext_desc: dict) -> "SpyreBetaTensorExt":
+        if len(frame.shape) > 1 or frame.dtype != DType.U8:
+            raise ValueError("Spyre beta profile only supports rank-1 U8 tensors")
+        logical_shape = ext_desc.get("logical_shape", frame.shape)
+        if not isinstance(logical_shape, list):
+            raise ValueError("logical_shape must be an array")
+
+        logical_dtype = DType(ext_desc.get("logical_dtype", frame.dtype.value))
+        if logical_dtype not in [DType.BF16, DType.F16, DType.F32, DType.I32]:
+            raise ValueError("unsupported Spyre dtype")
+
+        nbytes = SpyreBetaTensorExt._calc_physical_nbytes(logical_shape, logical_dtype)
+        if nbytes > frame.shape[0]:
             raise ValueError(
-                "conversion requires floating-point weights or I32 input and output"
+                f"Spyre tensor {logical_shape} {logical_dtype} requires {nbytes} bytes, "
+                f"but frame has only {frame.shape[0]} bytes"
             )
-        return SpyreTensorMetadataBeta.from_dict(
+        return SpyreBetaTensorExt(logical_shape, logical_dtype, nbytes)
+
+    @staticmethod
+    def from_plain(
+        frame: TensorFrame, dtype: DType | None = None
+    ) -> "SpyreBetaTensorExt":
+        logical_dtype = frame.dtype if dtype is None else dtype
+        nbytes = SpyreBetaTensorExt._calc_physical_nbytes(frame.shape, logical_dtype)
+        return SpyreBetaTensorExt(frame.shape, logical_dtype, nbytes)
+
+
+@dataclass(frozen=True)
+class SpyreBetaSafeTensorsMetadata:
+    """Spyre beta conversion metadata for one original safetensors file."""
+
+    PROFILE: ClassVar[str] = "spyre.native.beta"
+    tensor_exts: Mapping[str, SpyreBetaTensorExt]
+
+    def get_tensor_exts(self, name: str) -> SpyreBetaTensorExt | None:
+        return self.tensor_exts.get(name)
+
+    @staticmethod
+    def to_ext(tensor_exts: Mapping[str, dict[str, list[int] | str]]) -> dict[str, str]:
+        from . import DEVICE_NATIVE_FORMAT_KEY
+
+        envelope = {
+            "profile": SpyreBetaSafeTensorsMetadata.PROFILE,
+            "tensors": {name: tensor_ext for name, tensor_ext in tensor_exts.items()},
+        }
+        return {
+            DEVICE_NATIVE_FORMAT_KEY: json.dumps(envelope, separators=(",", ":")),
+        }
+
+    @staticmethod
+    def profile_key() -> str:
+        return SpyreBetaSafeTensorsMetadata.PROFILE
+
+    @staticmethod
+    def from_extended(
+        frames: Mapping[str, TensorFrame], tensor_exts: Mapping[str, dict]
+    ) -> "SpyreBetaSafeTensorsMetadata":
+        return SpyreBetaSafeTensorsMetadata(
             {
-                "logical_shape": frame.shape,
-                "logical_dtype": dtype.value,
-                "format": supported[0],
+                name: SpyreBetaTensorExt.from_extended(frame, tensor_exts.get(name, {}))
+                for name, frame in frames.items()
             }
         )
 
-    def to_dict(self) -> dict[str, list[int] | str]:
-        """Serialize the logical descriptor, omitting beta defaults."""
-        descriptor: dict[str, list[int] | str] = {
-            "logical_shape": list(self.logical_shape)
-        }
-        if self.logical_dtype != DType.BF16:
-            descriptor["logical_dtype"] = self.logical_dtype.value
-        if self.format != "dlfloat16":
-            descriptor["format"] = self.format
-        return descriptor
-
     @staticmethod
-    def from_dict(descriptor: dict) -> "SpyreTensorMetadataBeta":
-        if "logical_shape" not in descriptor or descriptor.keys() - {
-            "logical_shape",
-            "logical_dtype",
-            "format",
-        }:
-            raise ValueError("invalid tensor descriptor fields")
-
-        shape = descriptor["logical_shape"]
-        max_rank = SpyreTensorMetadataBeta._MAX_RANK
-        if not isinstance(shape, list) or len(shape) > max_rank:
-            raise ValueError(
-                f"logical_shape must be an array of at most {max_rank} extents"
-            )
-        max_extent = SpyreTensorMetadataBeta._MAX_EXTENT
-        if any(
-            type(extent) is not int or not 0 < extent <= max_extent for extent in shape
-        ):
-            raise ValueError("logical_shape extents must be positive bounded integers")
-
-        dtype = descriptor.get("logical_dtype", "BF16")
-        fmt = descriptor.get("format", "dlfloat16")
-        if not isinstance(dtype, str) or not isinstance(fmt, str):
-            raise ValueError("logical_dtype and format must be strings")
-        logical_dtype = DType(dtype)
-        supported = SpyreTensorMetadataBeta._FORMATS.get(logical_dtype)
-        if supported is None or fmt != supported[0]:
-            raise ValueError("unsupported Spyre dtype and format combination")
-
-        # The beta profile fixes stick-last.v1: a scalar occupies one stick;
-        # otherwise only the last axis is padded.
-        stick = supported[1]
-        nbytes = 128
-        max_tensor_bytes = SpyreTensorMetadataBeta._MAX_TENSOR_BYTES
-        if shape:
-            nbytes *= (shape[-1] + stick - 1) // stick
-            for extent in shape[:-1]:
-                nbytes *= extent
-                if nbytes > max_tensor_bytes:
-                    break
-        if nbytes > max_tensor_bytes:
-            raise ValueError("Spyre tensor exceeds byte limit")
-        return SpyreTensorMetadataBeta(tuple(shape), logical_dtype, fmt, nbytes)
-
-    @staticmethod
-    def is_supported_dtype(dtype: DType) -> bool:
-        return dtype in SpyreTensorMetadataBeta._FORMATS
-
-
-@dataclass(frozen=True)
-class SafeTensorsMetadataSpyreBeta:
-    """Spyre beta conversion metadata for one original safetensors file."""
-
-    tensors: Mapping[str, SpyreTensorMetadataBeta]
-
-    @staticmethod
-    def from_original(
-        metadata: "SafeTensorsMetadata", dtype: DType
-    ) -> "SafeTensorsMetadataSpyreBeta":
-        from . import DEVICE_NATIVE_FORMAT_KEY
-
-        if (
-            isinstance(metadata.metadata, dict)
-            and DEVICE_NATIVE_FORMAT_KEY in metadata.metadata
-        ):
-            raise ValueError(f"{metadata.src}: conversion requires a plain checkpoint")
-        tensors = {}
-        for name, frame in metadata.tensors.items():
-            tensors[name] = SpyreTensorMetadataBeta.from_original(frame, dtype)
-        return SafeTensorsMetadataSpyreBeta(MappingProxyType(tensors))
-
-
-class SpyreMetadataExtBeta:
-    """Decode a shard's Spyre metadata without interpreting its payload bytes.
-
-    The caller must match ``tensors`` against the standard header's storage
-    keys and verify each carrier's dtype, shape and byte range before loading.
-    """
-
-    PROFILE: ClassVar[str] = "spyre.native.beta"
-
-    @staticmethod
-    def metadata(tensors: Mapping[str, SpyreTensorMetadataBeta]) -> dict[str, str]:
-        """Serialize the beta tensor descriptors for one shard."""
-        from . import DEVICE_NATIVE_FORMAT_KEY
-
-        if len(tensors) > 100_000 or sum(t.nbytes for t in tensors.values()) > 1 << 40:
-            raise ValueError("native shard exceeds tensor count or byte limit")
-        envelope = {
-            "profile": SpyreMetadataExtBeta.PROFILE,
-            "overrides": {
-                "tensors": {name: spec.to_dict() for name, spec in tensors.items()}
-            },
-        }
-        return {DEVICE_NATIVE_FORMAT_KEY: json.dumps(envelope, separators=(",", ":"))}
-
-    def __init__(self, metadata: dict):
-        profile = metadata.get("profile")
-        if profile != self.PROFILE:
-            raise ValueError(f"Spyre metadata requires profile {self.PROFILE}")
-        overrides = metadata.get("overrides")
-        if not isinstance(overrides, dict):
-            raise ValueError("Spyre metadata requires overrides")
-        if not {"tensors"} <= overrides.keys() <= {"tensors", "target"}:
-            raise ValueError(
-                "Spyre overrides requires tensors and optional target only"
-            )
-
-        target = overrides.get("target", {"tp_size": 1, "tp_rank": 0})
-        size, rank = target["tp_size"], target["tp_rank"]
-        if type(size) is not int or type(rank) is not int or not 0 <= rank < size:
-            raise ValueError(
-                "overrides.target must satisfy 0 <= tp_rank < tp_size with integers"
-            )
-
-        tensors = overrides["tensors"]
-        if not isinstance(tensors, dict):
-            raise ValueError(
-                "overrides.tensors must be an object keyed by storage name"
-            )
-        parsed = {}
-        for name, descriptor in tensors.items():
-            if not isinstance(descriptor, dict):
-                raise ValueError("overrides.tensors.<name> must be an object")
-            parsed[name] = SpyreTensorMetadataBeta.from_dict(descriptor)
-        self.tp_size = size
-        self.tp_rank = rank
-        self.tensors: Mapping[str, SpyreTensorMetadataBeta] = MappingProxyType(parsed)
+    def from_plain(frames: Mapping[str, TensorFrame]) -> "SpyreBetaSafeTensorsMetadata":
+        return SpyreBetaSafeTensorsMetadata(
+            {
+                name: SpyreBetaTensorExt.from_plain(frame)
+                for name, frame in frames.items()
+            }
+        )

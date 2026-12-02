@@ -17,7 +17,7 @@ from .st_types import Device, DType
 
 if TYPE_CHECKING:
     from .allocation import SharedDeviceAllocation
-    from .staging.metadata_ext.spyre import SpyreMetadataExtBeta
+    from .staging.metadata_ext.spyre import SpyreBetaSafeTensorsMetadata
 
 
 def init_logger(name: str):
@@ -412,7 +412,9 @@ class SafeTensorsMetadata:
         if staging_enabled():
             from .staging.metadata_ext import parse_extended_metadata
 
-            self.metadata_ext = parse_extended_metadata(self.metadata)
+            self.metadata_ext: Optional["SpyreBetaSafeTensorsMetadata"] = (
+                parse_extended_metadata(self)
+            )
 
     @classmethod
     def from_buffer(

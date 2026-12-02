@@ -12,6 +12,7 @@ from typing import (
     Set,
     Tuple,
     TypeVar,
+    Union,
 )
 
 from ..cpp import gds_device_buffer
@@ -65,7 +66,7 @@ class TensorBase:
         pass
 
     @abstractmethod
-    def view(self, dtype: DType) -> "TensorBase":
+    def view(self, dtype_or_int: Union[DType, int]) -> "TensorBase":
         pass
 
     @abstractmethod

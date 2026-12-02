@@ -17,10 +17,7 @@ if find_spec("fastsafetensors.staging") is None:
     pytest.skip("staging is not installed", allow_module_level=True)
 
 from fastsafetensors.staging.convert import spyre as native  # noqa: E402
-from fastsafetensors.staging.metadata_ext import (  # noqa: E402
-    DEVICE_NATIVE_FORMAT_KEY,
-    parse_extended_metadata,
-)
+from fastsafetensors.staging.metadata_ext import DEVICE_NATIVE_FORMAT_KEY  # noqa: E402
 
 torch = pytest.importorskip("torch")
 st = pytest.importorskip("safetensors.torch")
@@ -45,41 +42,54 @@ def _encode(values, shape, stick):
     return result
 
 
-@pytest.mark.parametrize("shape", [[], [4097], [71, 129], [3, 2, 5, 131], [129, 2]])
 @pytest.mark.parametrize(
-    "dtype,torch_dtype,stick",
+    "shape,source_dtype,workspace_bytes,whole",
     [
-        (DType.F16, torch.float16, 64),
-        (DType.BF16, torch.bfloat16, 64),
-        (DType.F32, torch.float32, 32),
-        (DType.I32, torch.int32, 32),
+        ([], torch.float64, 512, True),
+        ([2, 3, 65], torch.float64, 4096, True),
+        ([2, 2, 32], torch.float32, 512, True),  # Exactly at both bounds.
+        ([2, 2, 64], torch.float64, 512, False),  # Only the input exceeds the bound.
+        ([2, 3, 2], torch.float64, 512, False),  # Only the output exceeds the bound.
+        ([4097], torch.float64, 512, False),
+        ([71, 129], torch.float64, 512, False),
+        ([3, 2, 5, 131], torch.float64, 512, False),
+        ([129, 2], torch.float64, 512, False),
     ],
 )
-def test_bounded_conversion(tmp_path, monkeypatch, shape, dtype, torch_dtype, stick):
+@pytest.mark.parametrize(
+    "dtype,torch_dtype",
+    [(DType.F16, torch.float16), (DType.BF16, torch.bfloat16)],
+)
+def test_bounded_conversion(
+    tmp_path,
+    monkeypatch,
+    shape,
+    source_dtype,
+    workspace_bytes,
+    whole,
+    dtype,
+    torch_dtype,
+):
     monkeypatch.setenv("FASTSAFETENSORS_ENABLE_STAGING", "1")
     source = tmp_path / "in.safetensors"
-    if dtype == DType.I32:
-        # Include negative values and values that would lose precision in FP32.
-        values = (torch.arange(prod(shape), dtype=torch.int32) % 23 - 1) * 16_777_217
-    else:
-        values = torch.arange(prod(shape), dtype=torch.float64) % 23
-    values = values.reshape(shape)
+    values = (torch.arange(prod(shape), dtype=source_dtype) % 23).reshape(shape)
     st.save_file({"w": values}, source, metadata={"profile": "application-value"})
-    calls = []
+    reads, calls = [], []
     read_into = native._read_into
 
     def bounded_read(stream, buffer, offset):
-        assert len(buffer) <= 512
+        assert len(buffer) <= workspace_bytes
+        reads.append(len(buffer))
         read_into(stream, buffer, offset)
 
     def encode(entries):
         [(output, src, tile_shape, tile_dtype)] = entries
-        assert 0 < len(output) <= 512
-        assert 0 < len(src) <= 512
+        assert 0 < len(output) <= workspace_bytes
+        assert 0 < len(src) <= workspace_bytes
         assert tile_dtype == dtype.value
         tile = torch.frombuffer(src, dtype=torch_dtype)
-        output[:] = _encode(tile, tile_shape, stick)
-        calls.append(len(output))
+        output[:] = _encode(tile, tile_shape, 64)
+        calls.append(tile_shape)
 
     monkeypatch.setattr(native, "_read_into", bounded_read)
     monkeypatch.setitem(
@@ -91,59 +101,62 @@ def test_bounded_conversion(tmp_path, monkeypatch, shape, dtype, torch_dtype, st
         [str(source)],
         str(tmp_path / "out"),
         dtype=dtype,
-        num_shards=1,
-        workspace_bytes=512,
+        workspace_bytes=workspace_bytes,
     )
     with st.safe_open(paths[0], framework="pt") as checkpoint:
-        metadata = checkpoint.metadata()
-        ext = parse_extended_metadata(metadata)
-        assert ext is not None
-        assert (
-            json.loads(metadata[DEVICE_NATIVE_FORMAT_KEY])["profile"]
-            == "spyre.native.beta"
-        )
-        spec = ext.tensors["w"]
-        assert spec.logical_shape == tuple(shape)
-        assert spec.logical_dtype == dtype
-        if dtype == DType.I32:
-            assert spec.format == "int32"
+        envelope = json.loads(checkpoint.metadata()[DEVICE_NATIVE_FORMAT_KEY])
+        assert envelope["profile"] == "spyre.native.beta"
+        assert envelope["tensors"]["w"] == {
+            "logical_shape": shape,
+            "logical_dtype": dtype.value,
+        }
         payload = checkpoint.get_tensor("w")
-        assert payload.dtype == torch.uint8 and list(payload.shape) == [spec.nbytes]
-        assert payload.numpy().tobytes() == _encode(
-            values.to(torch_dtype), shape, stick
-        )
-    assert len(calls) > 1 if shape else len(calls) == 1
+        expected = _encode(values.to(torch_dtype), shape, 64)
+        assert payload.dtype == torch.uint8 and list(payload.shape) == [len(expected)]
+        assert payload.numpy().tobytes() == expected
+    if whole:
+        assert reads == [values.numel() * values.element_size()]
+        assert calls == [shape]
+    else:
+        assert len(calls) > 1
 
 
-@pytest.mark.parametrize(
-    "source_dtype,target_dtype",
-    [(torch.int32, DType.F32), (torch.float32, DType.I32), (torch.int64, DType.I32)],
-)
-def test_converter_rejects_casts_to_or_from_i32(
-    tmp_path, monkeypatch, source_dtype, target_dtype
-):
+@pytest.mark.parametrize("source_dtype", [torch.int32, torch.int64])
+def test_converter_rejects_integer_source(tmp_path, monkeypatch, source_dtype):
     source = tmp_path / "in.safetensors"
     st.save_file({"w": torch.ones(4, dtype=source_dtype)}, source)
-    monkeypatch.setitem(sys.modules, "torch_spyre", None)
-    with pytest.raises(
-        ValueError, match="I32 conversion requires both input and output"
-    ):
-        native.convert_to_spyre(
-            [str(source)], str(tmp_path / "out"), dtype=target_dtype, num_shards=1
-        )
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_spyre",
+        SimpleNamespace(
+            _C=SimpleNamespace(convert_buffers=lambda _: pytest.fail("encoded"))
+        ),
+    )
+    with pytest.raises(ValueError, match="requires floating-point weights"):
+        native.convert_to_spyre([str(source)], str(tmp_path / "out"))
     assert not list(tmp_path.glob("out*"))
 
 
-def test_converter_rejects_native_source_even_when_staging_is_disabled(
-    tmp_path, monkeypatch
-):
-    monkeypatch.delenv("FASTSAFETENSORS_ENABLE_STAGING", raising=False)
+def test_converter_skips_native_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("FASTSAFETENSORS_ENABLE_STAGING", "1")
     source = tmp_path / "in.safetensors"
+    envelope = {
+        "profile": "spyre.native.beta",
+        "tensors": {"w": {"logical_shape": [4], "logical_dtype": "F16"}},
+    }
     st.save_file(
-        {"w": torch.ones(4)}, source, metadata={DEVICE_NATIVE_FORMAT_KEY: "{}"}
+        {"w": torch.zeros(128, dtype=torch.uint8)},
+        source,
+        metadata={DEVICE_NATIVE_FORMAT_KEY: json.dumps(envelope)},
     )
-    with pytest.raises(ValueError, match="requires a plain checkpoint"):
-        native.convert_to_spyre([str(source)], str(tmp_path / "out"), num_shards=1)
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_spyre",
+        SimpleNamespace(
+            _C=SimpleNamespace(convert_buffers=lambda _: pytest.fail("encoded"))
+        ),
+    )
+    assert native.convert_to_spyre([str(source)], str(tmp_path / "out")) == []
     assert not list(tmp_path.glob("out*"))
 
 
@@ -160,7 +173,7 @@ def test_converter_cleans_up_after_encoder_failure(tmp_path, monkeypatch):
         SimpleNamespace(_C=SimpleNamespace(convert_buffers=fail)),
     )
     with pytest.raises(RuntimeError, match="conversion failed"):
-        native.convert_to_spyre([str(source)], str(tmp_path / "out"), num_shards=1)
+        native.convert_to_spyre([str(source)], str(tmp_path / "out"))
     assert not list(tmp_path.glob("out*"))
 
 

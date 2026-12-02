@@ -8,7 +8,7 @@ except ImportError as e:
 
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from ..common import SafeTensorsMetadata, SingleGroup
 from ..cpp import cpu_free, cpu_malloc, gds_device_buffer
@@ -111,9 +111,11 @@ class TorchTensor(TensorBase):
     def detach(self) -> "TorchTensor":
         return TorchTensor(self.device, self.dtype, self.real_tensor.detach())
 
-    def view(self, dtype: DType) -> "TorchTensor":
-        t2 = self.real_tensor.view(dtype_convert[dtype])
-        return TorchTensor(self.device, dtype, t2)
+    def view(self, dtype_or_int: Union[DType, int]) -> "TorchTensor":
+        if isinstance(dtype_or_int, DType):
+            t2 = self.real_tensor.view(dtype_convert[dtype_or_int])
+            return TorchTensor(self.device, dtype_or_int, t2)
+        return TorchTensor(self.device, self.dtype, self.real_tensor.view(dtype_or_int))
 
     def __getitem__(self, _val) -> "TorchTensor":
         return TorchTensor(self.device, self.dtype, self.real_tensor[_val])

@@ -169,7 +169,7 @@ def test_staging_metadata_preserves_physical_frame(
     declaration = json.dumps(
         {
             "profile": "spyre.native.beta",
-            "overrides": {"tensors": {"w": {"logical_shape": [32]}}},
+            "tensors": {"w": {"logical_shape": [32], "logical_dtype": "F16"}},
         }
     )
     path, content = _native_checkpoint(tmp_path, declaration)
@@ -179,6 +179,6 @@ def test_staging_metadata_preserves_physical_frame(
         monkeypatch.setattr(cpp, "read_buffer", lambda ptr, n: content[ptr : ptr + n])
         meta = SafeTensorsMetadata.from_buffer(0, len(content), str(path), framework)
     assert meta.metadata_ext is not None
-    assert meta.metadata_ext.tensors["w"].logical_shape == (32,)
+    assert meta.metadata_ext.tensor_exts["w"].logical_shape == [32]
     frame = meta.tensors["w"]
     assert (frame.dtype, frame.shape, frame.data_offsets) == (DType.U8, [128], [0, 128])
