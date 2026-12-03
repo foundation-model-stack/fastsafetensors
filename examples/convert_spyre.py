@@ -41,8 +41,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", help="checkpoint file, HF index, or directory")
     parser.add_argument("base", help="new output prefix, e.g. /output/gemma/model")
-    parser.add_argument("--dtype", choices=["F16", "BF16", "F32", "I32"], default="F16")
-    parser.add_argument("--num-shards", type=int, default=16)
+    parser.add_argument("--dtype", choices=["F16", "BF16"], default="F16")
     parser.add_argument("--fsync", action="store_true")
     parser.add_argument("--workspace-bytes", type=int, default=8 << 20)
     args = parser.parse_args()
@@ -59,7 +58,6 @@ def main() -> None:
         checkpoint_paths(args.source),
         args.base,
         dtype=DType(args.dtype),
-        num_shards=args.num_shards,
         fsync=args.fsync,
         progress=progress,
         workspace_bytes=args.workspace_bytes,
