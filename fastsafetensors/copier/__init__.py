@@ -17,6 +17,7 @@ from .registry import (
     get_copier_class,
     load_and_init_and_check_copier,
     register_copier_constructor,
+    resolve_copier_type,
     select_copier,
 )
 from .threefs import ThreeFSFileCopier

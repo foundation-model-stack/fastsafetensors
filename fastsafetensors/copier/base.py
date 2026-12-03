@@ -113,6 +113,9 @@ def validated_chunk_allocation_size(
 
 class CopierInterface(ABC):
     metadata: SafeTensorsMetadata
+    device_native = False
+    # Maximum gap to coalesce when building byte ranges from a tensor filter.
+    tensor_filter_merge_gap = 4096
 
     def enable_tensor_readiness(self) -> bool:
         """Opt into view creation during IO and tensor-specific DMA waits.

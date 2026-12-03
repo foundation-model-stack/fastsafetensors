@@ -696,6 +696,67 @@ def test_SafeTensorsFileLoader_copier_selection(
     assert captured["copier_type"] == expected_type
 
 
+@pytest.mark.parametrize("device_name", ["cpu", "cuda:0", "gpu:0"])
+@pytest.mark.parametrize("system,expected", [("Linux", "gds"), ("Windows", "dstorage")])
+def test_builtin_copier_defaults(monkeypatch, device_name, system, expected):
+    from fastsafetensors.copier import registry
+
+    monkeypatch.setattr(registry.platform, "system", lambda: system)
+    device = Device.from_str(device_name)
+    assert registry.resolve_copier_type(device, None) == expected
+
+
+@pytest.mark.parametrize(
+    "device_name,gds_available,expected",
+    [
+        ("cuda:0", False, "nogds"),
+        ("cuda:0", True, "gds"),
+        ("gpu:0", True, "gds"),
+        ("cpu", True, "gds"),
+    ],
+)
+def test_loader_numa_uses_selected_backend(
+    framework, monkeypatch, device_name, gds_available, expected
+):
+    import fastsafetensors.loader as loader
+    from fastsafetensors.copier import registry
+
+    monkeypatch.setenv("FASTSAFETENSORS_UNIFIED_MEM", "0")
+    monkeypatch.setattr(loader, "gl_set_numa", False)
+    calls = []
+
+    def probe(name, device, **options):
+        assert options["set_numa"] is True
+        calls.append(("probe", name))
+        return gds_available if name == "gds" else True
+
+    def numa_node(index):
+        calls.append(("lookup", index))
+        return 2
+
+    def construct(copier_type, device, **options):
+        assert options["set_numa"] is True
+        calls.append(("factory", copier_type))
+        return lambda *args: None
+
+    monkeypatch.setattr(registry, "load_and_init_and_check_copier", probe)
+    monkeypatch.setattr(loader, "get_device_numa_node", numa_node)
+    monkeypatch.setattr(
+        fstcpp, "set_numa_node", lambda node: calls.append(("bind", node))
+    )
+    monkeypatch.setattr(loader, "create_copier_constructor", construct)
+    loader.BaseSafeTensorsFileLoader(
+        None, Device.from_str(device_name), "gds", framework=framework.get_name()
+    )
+
+    expected_calls = [("probe", "gds")]
+    if expected == "nogds":
+        expected_calls.append(("probe", "nogds"))
+    elif device_name != "cpu":
+        expected_calls.extend([("lookup", 0), ("bind", 2)])
+    assert calls == expected_calls + [("factory", expected)]
+
+
 @pytest.mark.parametrize(
     "requested,device_name,gds_choice,expected",
     [
@@ -1796,15 +1857,18 @@ def test_from_file_empty_metadata(tmp_dir, framework) -> None:
 
 def test_no_module_level_torch_import_outside_frameworks() -> None:
     # Policy: framework-specific imports live behind the frameworks
-    # abstraction. Only the torch backend (frameworks/_torch.py) may import
-    # torch at module level; copiers and core modules must go through
-    # FrameworkOpBase.
+    # abstraction. Only the PyTorch adapter and its runtime implementations
+    # may import torch at module level.
     import ast
 
     import fastsafetensors
 
     pkg_dir = os.path.dirname(fastsafetensors.__file__)
-    allowed = {os.path.join("frameworks", "_torch.py")}
+    allowed = {
+        os.path.join("frameworks", "_torch.py"),
+        os.path.join("frameworks", "torch_runtimes.py"),
+        os.path.join("staging", "frameworks", "torch_spyre.py"),
+    }
 
     def imports_torch(stmts) -> bool:
         for node in stmts:

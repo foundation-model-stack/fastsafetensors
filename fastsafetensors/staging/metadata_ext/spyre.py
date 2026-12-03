@@ -26,15 +26,18 @@ class SpyreBetaTensorExt:
     def _calc_physical_nbytes(logical_shape: list[int], logical_dtype: DType) -> int:
         if not logical_shape:
             return 128
-        if any(type(extent) is not int or extent <= 0 for extent in logical_shape):
-            raise ValueError("logical_shape extents must be positive integers")
+        if len(logical_shape) > 16 or any(
+            type(extent) is not int or not 0 < extent < 1 << 31
+            for extent in logical_shape
+        ):
+            raise ValueError("invalid Spyre logical shape")
         lanes = 128 // int(DTYPE_SIZES[logical_dtype])
         sticks = (logical_shape[-1] + lanes - 1) // lanes
         return 128 * prod(logical_shape[:-1]) * sticks
 
     @staticmethod
     def from_extended(frame: TensorFrame, ext_desc: dict) -> "SpyreBetaTensorExt":
-        if len(frame.shape) > 1 or frame.dtype != DType.U8:
+        if len(frame.shape) != 1 or frame.dtype != DType.U8:
             raise ValueError("Spyre beta profile only supports rank-1 U8 tensors")
         logical_shape = ext_desc.get("logical_shape", frame.shape)
         if not isinstance(logical_shape, list):
@@ -45,10 +48,15 @@ class SpyreBetaTensorExt:
             raise ValueError("unsupported Spyre dtype")
 
         nbytes = SpyreBetaTensorExt._calc_physical_nbytes(logical_shape, logical_dtype)
-        if nbytes > frame.shape[0]:
+        if nbytes > 4 << 30:
+            raise ValueError("Spyre tensor exceeds byte limit")
+        if (
+            frame.shape != [nbytes]
+            or frame.data_offsets[1] - frame.data_offsets[0] != nbytes
+        ):
             raise ValueError(
                 f"Spyre tensor {logical_shape} {logical_dtype} requires {nbytes} bytes, "
-                f"but frame has only {frame.shape[0]} bytes"
+                f"but the U8 carrier does not match"
             )
         return SpyreBetaTensorExt(logical_shape, logical_dtype, nbytes)
 
@@ -71,6 +79,10 @@ class SpyreBetaSafeTensorsMetadata:
     def get_tensor_exts(self, name: str) -> SpyreBetaTensorExt | None:
         return self.tensor_exts.get(name)
 
+    def get_shape(self, name: str) -> list[int] | None:
+        spec = self.get_tensor_exts(name)
+        return list(spec.logical_shape) if spec is not None else None
+
     @staticmethod
     def to_ext(tensor_exts: Mapping[str, dict[str, list[int] | str]]) -> dict[str, str]:
         from . import DEVICE_NATIVE_FORMAT_KEY
@@ -91,9 +103,13 @@ class SpyreBetaSafeTensorsMetadata:
     def from_extended(
         frames: Mapping[str, TensorFrame], tensor_exts: Mapping[str, dict]
     ) -> "SpyreBetaSafeTensorsMetadata":
+        if not isinstance(tensor_exts, dict) or tensor_exts.keys() != frames.keys():
+            raise ValueError("Spyre descriptors must match the shard tensor names")
+        if any(not isinstance(desc, dict) for desc in tensor_exts.values()):
+            raise ValueError("Spyre tensor descriptors must be objects")
         return SpyreBetaSafeTensorsMetadata(
             {
-                name: SpyreBetaTensorExt.from_extended(frame, tensor_exts.get(name, {}))
+                name: SpyreBetaTensorExt.from_extended(frame, tensor_exts[name])
                 for name, frame in frames.items()
             }
         )

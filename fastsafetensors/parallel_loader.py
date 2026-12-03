@@ -250,7 +250,11 @@ class PipelineParallel:
         self.borrowed_tensors = borrowed_tensors
         # Preserve independent outputs and the existing clone budget by default.
         # Only an explicit borrowed mode exports the raw loader storage.
-        self.need_clone = pg.size() == 1 and not borrowed_tensors
+        self.need_clone = (
+            pg.size() == 1
+            and not borrowed_tensors
+            and not loader.copier_class.device_native
+        )
         if broadcast_run_bytes < 0 or broadcast_run_tensors < 0:
             raise ValueError("broadcast run limits must be non-negative")
         self.broadcast_run_bytes = broadcast_run_bytes

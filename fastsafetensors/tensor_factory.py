@@ -251,6 +251,10 @@ class LazyTensorFactory:
     def shuffle_multi_cols(
         self, pg: ProcessGroupBase, tensor_names: List[str], dim: int
     ) -> TensorBase:
+        if pg.size() == 1:
+            # No sharding: concatenate the loaded tensors, not their file frames.
+            tensors = [self.shuffle(pg, name, -1) for name in tensor_names]
+            return self.framework.concat_tensors(tensors, dim=dim)
         rank_tensors: List[List[TensorBase]] = [[] for i in range(0, pg.size())]
         new_shape: List[int] = []
         rank_sizes = [0] * pg.size()
@@ -298,8 +302,6 @@ class LazyTensorFactory:
                             )
                         ]
                     )
-        if pg.size() == 1:
-            return self.framework.concat_tensors(rank_tensors[self.rank], dim=dim)
         scatter_list: List[TensorBase] = []
 
         if self.rank == pg.rank():
@@ -373,7 +375,11 @@ class LazyTensorFactory:
         """
         try:
             if self.copier is not None:
-                if self.wait_tensor is None and self.gbuf is not None:
+                if (
+                    self.wait_tensor is None
+                    and self.gbuf is not None
+                    and not self.copier.device_native
+                ):
                     # A later file can fail before this blocking copier's
                     # wait_io was reached. Drain its writes before cleanup.
                     self.copier.wait_io(self.gbuf, noalign=True)

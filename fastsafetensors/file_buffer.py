@@ -100,7 +100,7 @@ class FilesBufferOnDevice:
 
     def get_shape(self, tensor_name: str) -> List[int]:
         rank, lidx = self._get_rank_lidx(tensor_name)
-        return self.rank_loaders[rank][lidx].metadata.tensors[tensor_name].shape
+        return self.rank_loaders[rank][lidx].metadata.get_shape(tensor_name)
 
     def _get_rank_lidx(self, tensor_name: str) -> Tuple[int, int]:
         if tensor_name not in self.key_to_rank_lidx:
