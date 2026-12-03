@@ -62,6 +62,42 @@ def _read_into(stream, buffer: memoryview, offset: int) -> None:
         done += count
 
 
+def _validate_workspace(workspace_bytes: int) -> None:
+    if type(workspace_bytes) is not int or workspace_bytes < 512:
+        raise ValueError("conversion workspace must be an integer >= 512 bytes")
+
+
+def _get_encoder():
+    from torch_spyre import _C
+
+    convert_buffers = getattr(_C, "convert_buffers", None)
+    if not callable(convert_buffers):
+        raise RuntimeError("Spyre conversion requires torch_spyre._C.convert_buffers")
+    return convert_buffers
+
+
+def _host_buffer_view(tensor):
+    return memoryview(tensor.view(-1).view(DType.U8).get_raw().numpy())
+
+
+def _encode_tile(encoder, output, tensor, dtype, shape, offset, length):
+    """Encode a dense CPU tile into a caller-owned physical output range."""
+    cast = tensor if tensor.dtype == dtype else tensor.to(dtype=dtype)
+    with _host_buffer_view(cast) as source, output[offset : offset + length] as dest:
+        encoder([(dest, source, shape, dtype.value)])
+
+
+def _tiles_for_tensor(ext, source_width, workspace_bytes):
+    shape = ext.logical_shape
+    numel = prod(shape)
+    if max(numel * source_width, ext.physical_nbytes) <= workspace_bytes:
+        yield shape, [(0, numel)], 0, ext.physical_nbytes
+    else:
+        yield from _conversion_tiles(
+            shape, ext.logical_dtype, source_width, workspace_bytes
+        )
+
+
 def convert_to_spyre(
     source_paths: Sequence[str],
     base: str,
@@ -78,22 +114,14 @@ def convert_to_spyre(
     """
     if dtype not in {DType.F16, DType.BF16}:
         raise ValueError("conversion dtype must be F16 or BF16")
-    if type(workspace_bytes) is not int or workspace_bytes < 512:
-        raise ValueError("conversion workspace must be an integer >= 512 bytes")
+    _validate_workspace(workspace_bytes)
 
     paths = shard_paths(base, 1)
     if any(os.path.lexists(path) for path in paths):
         raise FileExistsError("conversion output already exists; choose a new base")
 
     framework = get_framework_op("pytorch")
-    from torch_spyre import _C
-
-    convert_buffers = getattr(_C, "convert_buffers", None)
-    if not callable(convert_buffers):
-        raise RuntimeError("Spyre conversion requires torch_spyre._C.convert_buffers")
-
-    def host_buffer_view(tensor):
-        return memoryview(tensor.view(-1).view(DType.U8).get_raw().numpy())
+    encoder = _get_encoder()
 
     entries = []
     for path in source_paths:
@@ -127,21 +155,14 @@ def convert_to_spyre(
 
     def fill(work):
         for buffer, e in work:
-            path, header, frame, _ = e.source
+            path, header, frame, ext = e.source
             source_width = int(framework.get_dtype_size(frame.dtype))
             data_start = header + frame.data_offsets[0]
-            numel = prod(frame.shape)
-            # The cast is no larger than the padded output.
-            if max(numel * source_width, e.nbytes) <= workspace_bytes:
-                tiles = ((frame.shape, [(0, numel)], 0, e.nbytes),)
-            else:
-                tiles = _conversion_tiles(
-                    frame.shape, dtype, source_width, workspace_bytes
-                )
+            tiles = _tiles_for_tensor(ext, source_width, workspace_bytes)
             with open(path, "rb", buffering=0) as stream:
                 for shape, runs, offset, length in tiles:
                     src = framework.get_empty_tensor(shape, frame.dtype, Device())
-                    with host_buffer_view(src) as view:
+                    with _host_buffer_view(src) as view:
                         cursor = 0
                         for start, count in runs:
                             end = cursor + count * source_width
@@ -150,13 +171,8 @@ def convert_to_spyre(
                                     stream, part, data_start + start * source_width
                                 )
                             cursor = end
-                    cast = src.to(dtype=dtype)
-                    with (
-                        host_buffer_view(cast) as source_view,
-                        buffer[offset : offset + length] as output,
-                    ):
-                        convert_buffers([(output, source_view, shape, dtype.value)])
-                    del cast, src
+                    _encode_tile(encoder, buffer, src, dtype, shape, offset, length)
+                    del src
             if progress is not None:
                 progress(e.name, e.nbytes)
 
