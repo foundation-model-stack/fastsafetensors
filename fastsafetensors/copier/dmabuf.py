@@ -130,6 +130,15 @@ all of its reads before it returns the views. Each tensor request also
 collects the reads that have finished, so the reads of the next file, held
 back so that its drive reads one file after another, keep being issued
 while the current file is consumed.
+
+Memory reuse. ``ParallelLoader`` frees a file's memory when the consumer is
+done with its tensors and allocates the next file's memory soon after. The
+device's memory counter keeps counting freed memory for tens of
+milliseconds, so without reuse it reports a third file's memory for that
+time. The copiers of one loader therefore share a ``DedicatedPool``: memory a copier
+allocated goes back to the pool when it is freed, and the next allocation
+that fits reuses it. The pool frees what it holds when the loader is
+closed.
 """
 
 from __future__ import annotations
@@ -141,6 +150,7 @@ import os
 import platform
 import threading
 import warnings
+import weakref
 from bisect import bisect_right
 from operator import itemgetter
 from typing import (
@@ -159,6 +169,7 @@ from ..common import SafeTensorsMetadata, init_logger, is_gpu_found, is_odirect_
 from ..frameworks import FrameworkOpBase, TensorBase
 from ..io_uring_dmabuf import (
     DMABUF_REGISTER_MAX_BYTES,
+    DedicatedPool,
     IoUring,
     RegisteredRegion,
     cuda_dmabuf_supported,
@@ -277,6 +288,7 @@ class DmabufFileCopier(CopierInterface):
         fallback_cache: Optional[List[CopierConstructFunc]] = None,
         nogds_options: Optional[Dict] = None,
         align: Optional[int] = None,
+        pool: Optional[DedicatedPool] = None,
     ):
         self.framework = framework
         self.metadata = metadata
@@ -284,6 +296,7 @@ class DmabufFileCopier(CopierInterface):
         self.ring = ring
         self.io_bytes = _round_down(max(io_bytes, ALIGN))
         self.queue_depth = max(1, queue_depth)
+        self._pool = pool
         # Allocations start their reads at, and register, whole pages.
         self.granule = max(ALIGN, page_size())
         if register_bytes is None:
@@ -478,15 +491,23 @@ class DmabufFileCopier(CopierInterface):
 
     # -- allocation ---------------------------------------------------------
 
-    def _alloc(self, length: int) -> Tuple[fstcpp.gds_device_buffer, int]:
+    def _alloc(
+        self, length: int, registered: bool = True, reuse: bool = True
+    ) -> Tuple[fstcpp.gds_device_buffer, int]:
         """Allocate ``length`` plus one granule; return the buffer and the pad.
 
         The pad puts the start of the reads on a granule boundary, and the
-        whole granules from there hold ``length``.
+        whole granules from there hold ``length``. Memory to be registered
+        must not exceed the registration cap: the ROCm exporter exports the
+        whole allocation, so reused memory must fit under the cap too.
         """
         total = self._granules(length) + self.granule
         if self.is_device:
-            ptr = dedicated_malloc(total, self.is_hip)
+            if self._pool is not None and reuse:
+                limit = self.register_bytes if registered else None
+                ptr = self._pool.malloc(total, self.is_hip, limit)
+            else:
+                ptr = dedicated_malloc(total, self.is_hip)
             gbuf = fstcpp.gds_device_buffer(ptr, total, True)
             self.framework.mem_used += total
         else:
@@ -612,8 +633,9 @@ class DmabufFileCopier(CopierInterface):
     ) -> fstcpp.gds_device_buffer:
         pieces = self._plan_pieces()
         if not pieces:
-            # Nothing selected: hand back one page so the factory has a buffer.
-            gbuf, pad = self._alloc(0)
+            # Nothing selected: hand back one page so the factory has a
+            # buffer. It would not reuse idle memory, so leave the pool alone.
+            gbuf, pad = self._alloc(0, reuse=False)
             empty = _Piece(_round_down(self.metadata.header_length), 0)
             empty.file_hi = empty.file_lo
             empty.gbuf, empty.pad = gbuf, pad
@@ -625,7 +647,7 @@ class DmabufFileCopier(CopierInterface):
             return gbuf
         try:
             for piece in pieces:
-                piece.gbuf, piece.pad = self._alloc(piece.span)
+                piece.gbuf, piece.pad = self._alloc(piece.span, not piece.oversize)
                 self.pieces.append(piece)
                 self._submit_piece(piece)
             self.ring.submit()
@@ -643,13 +665,18 @@ class DmabufFileCopier(CopierInterface):
 
     def _abort(self) -> None:
         """Drain, release and free everything; used before a retry or re-raise."""
+        drained = False
         try:
+            failed = False
             for user_data, _off, _length in self.reqs:
                 try:
                     self.ring.wait(user_data)
                 except Exception:
-                    pass
+                    failed = True
+            drained = not failed
         finally:
+            if not drained:
+                self._keep_from_pool()
             self.reqs.clear()
             self._release_registrations()
             for piece in self.pieces:
@@ -727,6 +754,9 @@ class DmabufFileCopier(CopierInterface):
                 failure = self._read_failure(off, length, res)
                 if failure is not None:
                     failures.append(failure)
+        except BaseException:
+            self._keep_from_pool()
+            raise
         finally:
             self.reqs.clear()
             error = self._release_registrations()
@@ -972,12 +1002,32 @@ class DmabufFileCopier(CopierInterface):
 
     def _drain_reads(self) -> None:
         """Wait for every read; keep the results for ``finish_io``."""
-        for user_data, _off, _length in self.reqs:
-            if user_data not in self._results:
-                try:
-                    self._results[user_data] = self.ring.wait(user_data)
-                except Exception:
-                    pass
+        failed = False
+        try:
+            for user_data, _off, _length in self.reqs:
+                if user_data not in self._results:
+                    try:
+                        self._results[user_data] = self.ring.wait(user_data)
+                    except Exception:
+                        failed = True
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if failed:
+                self._keep_from_pool()
+
+    def _keep_from_pool(self) -> None:
+        """Send this load's memory to the driver when freed, not to the pool.
+
+        A read the copier could not wait for may still write into it.
+        """
+        if self._pool is None:
+            return
+        for piece in self.pieces:
+            for gbuf in [piece.gbuf] + [sbuf for sbuf, *_ in piece.staging]:
+                if gbuf is not None:
+                    self._pool.forget(gbuf.get_base_address())
 
     def wait_tensor(self, name: str) -> None:
         if self._fallback is not None:
@@ -1119,6 +1169,7 @@ def new_dmabuf_file_copier(
     ring = _new_ring(
         queue_depth, max(1, device_bytes // _round_down(max(io_bytes, ALIGN)))
     )
+    pool = DedicatedPool()
 
     fallback_cache: List[CopierConstructFunc] = []
 
@@ -1136,8 +1187,14 @@ def new_dmabuf_file_copier(
             fallback_cache=fallback_cache,
             nogds_options=kwargs,
             align=align,
+            pool=pool,
         )
 
     # Keep the ring alive as long as the constructor is referenced by the loader.
     construct_copier.ring = ring  # type: ignore[attr-defined]
+    construct_copier.pool = pool  # type: ignore[attr-defined]
+    # The loader drops the constructor when it closes; free the idle memory
+    # then. Not at interpreter exit, when the GPU runtime may be gone.
+    finalizer = weakref.finalize(construct_copier, pool.close)
+    finalizer.atexit = False  # type: ignore[misc]  # a documented attribute
     return construct_copier

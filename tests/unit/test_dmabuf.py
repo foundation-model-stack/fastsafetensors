@@ -1026,3 +1026,52 @@ def test_dmabuf_reads_files_on_one_device_in_order(framework, shard_files, monke
     switch = names.index(os.path.basename(second))
     assert switch > 1 and set(names[:switch]) == {os.path.basename(first)}
     assert set(names[switch:]) == {os.path.basename(second)}
+
+
+def test_dmabuf_pool_closes_with_the_loader(framework):
+    """The copiers' memory pool frees what it holds when the loader closes."""
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    pool = loader.copier_constructor.pool
+    assert not pool._closed
+    loader.close()
+    assert pool._closed
+
+
+def test_dmabuf_failed_drain_keeps_memory_from_the_pool(
+    framework, shard_files, monkeypatch
+):
+    """When a read cannot be waited for, the load's memory must not go back
+    to the pool, where the next file could get it while the read writes."""
+    from unittest import mock
+
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(16 * 1024))
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [shard_files[0]]})
+    try:
+        from fastsafetensors.common import SafeTensorsMetadata
+
+        meta = SafeTensorsMetadata.from_file(shard_files[0], loader.framework)
+        copier = loader.copier_constructor(meta, loader.device, loader.framework)
+        copier._pool = mock.Mock()
+        gbuf = copier.submit_io(True, 1 << 30)
+        addresses = {p.gbuf.get_base_address() for p in copier.pieces}
+        assert len(addresses) > 1
+
+        def broken_wait(self, user_data):
+            raise OSError(5, "injected wait failure")
+
+        monkeypatch.setattr(IoUring, "wait", broken_wait)
+        with pytest.raises(OSError, match="injected"):
+            copier.finish_io()
+        forgotten = {c.args[0] for c in copier._pool.forget.call_args_list}
+        assert addresses <= forgotten
+        monkeypatch.undo()
+        assert copier.pieces[0].gbuf is gbuf
+        for piece in copier.pieces:
+            loader.framework.free_tensor_memory(piece.gbuf, loader.device)
+    finally:
+        loader.close()

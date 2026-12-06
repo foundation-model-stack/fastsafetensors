@@ -593,3 +593,76 @@ def test_held_back_reads_are_issued_by_any_call_into_the_ring():
         for fds in pipes:
             for fd in fds:
                 os.close(fd)
+
+
+@pytest.fixture
+def fake_dedicated(monkeypatch):
+    """Dedicated allocations without a GPU: record mallocs, syncs and frees."""
+    import fastsafetensors.io_uring_dmabuf as mod
+
+    log = {"malloc": [], "sync": [], "free": []}
+    next_ptr = [1 << 32]
+
+    def malloc(size, is_hip):
+        ptr = next_ptr[0]
+        next_ptr[0] += 1 << 33
+        mod._DEDICATED[ptr] = (size, is_hip, 0)
+        log["malloc"].append(size)
+        return ptr
+
+    def free(ptr):
+        log["free"].append(mod._DEDICATED.pop(ptr)[0])
+        return True
+
+    monkeypatch.setattr(mod, "dedicated_malloc", malloc)
+    monkeypatch.setattr(mod, "_free_dedicated", free)
+    monkeypatch.setattr(mod, "_synchronize_device_of", log["sync"].append)
+    yield mod, log
+    mod._POOLED.clear()
+
+
+def test_dedicated_pool_reuses_freed_memory(fake_dedicated):
+    """A freed allocation serves the next one that fits, after the device
+    finished its queued work; close frees what is idle and later frees go
+    back to the driver."""
+    mod, log = fake_dedicated
+    pool = mod.DedicatedPool()
+    big = pool.malloc(1000, True)
+    small = pool.malloc(900, True)
+    assert mod.release_dedicated(big) and mod.release_dedicated(small)
+    assert log["sync"] == [big, small] and log["free"] == []
+    # The smallest idle allocation that holds the request.
+    assert pool.malloc(800, True) == small and pool.reused == 1
+    # None is under the limit: the idle ones are freed before allocating.
+    third = pool.malloc(800, True, limit=900)
+    assert third not in (big, small) and log["free"] == [1000]
+    assert mod.release_dedicated(third)
+    pool.close()
+    assert sorted(log["free"]) == [800, 1000]
+    # Memory freed after close goes straight back to the driver.
+    assert mod.release_dedicated(small) and sorted(log["free"]) == [800, 900, 1000]
+    assert log["malloc"] == [1000, 900, 800] and not mod._POOLED
+
+
+def test_dedicated_pool_skips_memory_twice_the_request(fake_dedicated):
+    """A request much smaller than the idle memory allocates anew rather
+    than hold the large allocation."""
+    mod, log = fake_dedicated
+    pool = mod.DedicatedPool()
+    assert mod.release_dedicated(pool.malloc(4096, False))
+    assert pool.malloc(1024, False) and pool.reused == 0
+    assert log["free"] == [4096]
+    pool.close()
+
+
+def test_dedicated_pool_forgotten_memory_goes_to_the_driver(fake_dedicated):
+    """Memory a read may still write into is never handed out again by the
+    pool: once forgotten, freeing it frees it to the driver."""
+    mod, log = fake_dedicated
+    pool = mod.DedicatedPool()
+    ptr = pool.malloc(1000, True)
+    pool.forget(ptr)
+    assert mod.release_dedicated(ptr)
+    assert log["free"] == [1000] and pool.malloc(1000, True) != ptr
+    assert pool.reused == 0
+    pool.close()

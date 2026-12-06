@@ -985,8 +985,10 @@ def device_scope(index: Optional[int], is_hip: bool) -> Iterator[None]:
 # device runtime and record the pointer so the framework frees it the same
 # way.
 
-# ptr -> (size, is_hip, CUDA device index or -1)
+# ptr -> (size, is_hip, device index)
 _DEDICATED: Dict[int, Tuple[int, bool, int]] = {}
+# ptr -> the pool that takes the allocation back when it is freed
+_POOLED: Dict[int, "DedicatedPool"] = {}
 _HIP_MEMCPY_D2D = 3
 
 
@@ -1005,6 +1007,13 @@ def dedicated_malloc(size: int, is_hip: bool) -> int:
         _DEDICATED[int(dptr.value)] = (size, False, dev_index)
         return int(dptr.value)
     lib = _runtime(is_hip)
+    get = lib.hipGetDevice
+    get.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    get.restype = ctypes.c_int
+    dev = ctypes.c_int(0)
+    rc = get(ctypes.byref(dev))
+    if rc != 0:
+        raise RuntimeError(f"hipGetDevice: {rc}")
     fn = lib.hipMalloc
     fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
     fn.restype = ctypes.c_int
@@ -1012,12 +1021,22 @@ def dedicated_malloc(size: int, is_hip: bool) -> int:
     rc = fn(ctypes.byref(ptr), size)
     if rc != 0 or not ptr.value:
         raise MemoryError(f"hipMalloc({size}) failed: {rc}")
-    _DEDICATED[int(ptr.value)] = (size, True, -1)
+    _DEDICATED[int(ptr.value)] = (size, True, dev.value)
     return int(ptr.value)
 
 
 def release_dedicated(ptr: int) -> bool:
-    """Free a dedicated allocation; False when ``ptr`` is not one."""
+    """Free a dedicated allocation; False when ``ptr`` is not one.
+
+    An allocation from an open ``DedicatedPool`` goes back to that pool.
+    """
+    pool = _POOLED.pop(ptr, None)
+    if pool is not None and pool._take_back(ptr):
+        return True
+    return _free_dedicated(ptr)
+
+
+def _free_dedicated(ptr: int) -> bool:
     entry = _DEDICATED.pop(ptr, None)
     if entry is None:
         return False
@@ -1039,6 +1058,101 @@ def release_dedicated(ptr: int) -> bool:
     if rc != 0:
         raise RuntimeError(f"hipFree failed: {rc}")
     return True
+
+
+def _synchronize_device_of(ptr: int) -> None:
+    """Wait for the queued work of the device that holds ``ptr``."""
+    _size, is_hip, dev_index = _DEDICATED[ptr]
+    if not is_hip:
+        lib = _cuda_driver()
+        with _cuda_context(dev_index):
+            _cuda_check(lib.cuCtxSynchronize(), "cuCtxSynchronize")
+        return
+    lib = _runtime(is_hip)
+    fn = lib.hipDeviceSynchronize
+    fn.argtypes = []
+    fn.restype = ctypes.c_int
+    with device_scope(dev_index, is_hip):
+        rc = fn()
+    if rc != 0:
+        raise RuntimeError(f"hipDeviceSynchronize failed: {rc}")
+
+
+class DedicatedPool:
+    """Keep freed dedicated allocations of one device for reuse.
+
+    A loader that reads one file after another frees a file's memory when
+    its tensors are consumed and allocates the next file's memory soon
+    after. The device's memory counter keeps counting freed memory for
+    tens of milliseconds after the free, so for that time it reports the
+    old and the new allocation together. An allocation made through a
+    pool goes back to the pool when the framework frees it, once the
+    device has finished its queued work, as freeing it would. ``malloc``
+    takes the smallest idle allocation that holds the request and is at
+    most twice its size; when none fits, it frees the idle allocations
+    before it allocates. ``close`` frees the idle allocations, and memory
+    freed after it goes back to the driver.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle: List[int] = []
+        self._closed = False
+        self.reused = 0  # allocations served from idle memory
+
+    def malloc(self, size: int, is_hip: bool, limit: Optional[int] = None) -> int:
+        """Allocate ``size`` bytes, reusing idle memory of at most ``limit``.
+
+        Call it inside ``device_scope`` for the pool's device.
+        """
+        largest = 2 * size if limit is None else min(2 * size, limit)
+        with self._lock:
+            fits = [p for p in self._idle if size <= _DEDICATED[p][0] <= largest]
+            if fits and not self._closed:
+                ptr = min(fits, key=lambda p: _DEDICATED[p][0])
+                self._idle.remove(ptr)
+                _POOLED[ptr] = self
+                self.reused += 1
+                return ptr
+            stale, self._idle = self._idle, []
+        for ptr in stale:
+            _free_dedicated(ptr)
+        ptr = dedicated_malloc(size, is_hip)
+        with self._lock:
+            if not self._closed:
+                _POOLED[ptr] = self
+        return ptr
+
+    def forget(self, ptr: int) -> None:
+        """Free ``ptr`` to the driver, not back to this pool, when it is freed.
+
+        For memory a read may still be writing into: the kernel holds the
+        exported buffer until the read finishes, so the driver does not
+        hand it out before then, but this pool would.
+        """
+        if _POOLED.get(ptr) is self:
+            del _POOLED[ptr]
+
+    def _take_back(self, ptr: int) -> bool:
+        if self._closed:
+            return False
+        # Freeing waits for the device; so does handing the memory back,
+        # so that no queued copy still reads it when the next file's
+        # reads overwrite it.
+        _synchronize_device_of(ptr)
+        with self._lock:
+            if self._closed:
+                return False
+            self._idle.append(ptr)
+            return True
+
+    def close(self) -> None:
+        """Free the idle allocations; later frees go back to the driver."""
+        with self._lock:
+            self._closed = True
+            idle, self._idle = self._idle, []
+        for ptr in idle:
+            _free_dedicated(ptr)
 
 
 def device_memcpy(dst: int, src: int, size: int, is_hip: bool) -> None:
