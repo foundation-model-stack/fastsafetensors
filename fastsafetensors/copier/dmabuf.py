@@ -72,6 +72,8 @@ Environment variables:
   1 GiB (1073741824).
 - ``FASTSAFETENSORS_DMABUF_STRICT=1``: fail instead of falling back to the
   ``nogds`` copier when the ring, the export or the file setup is refused.
+- ``FASTSAFETENSORS_DMABUF_ALIGN``: alignment in bytes, a power of two up to
+  4096, for the start of the tensor data. Default 1: no move. See below.
 
 Alignment. O_DIRECT and NVMe DMA need the file offset and the destination
 address of each read to be 4 KiB aligned, so the reads place file offset
@@ -79,8 +81,35 @@ address of each read to be 4 KiB aligned, so the reads place file offset
 therefore starts at ``header_length`` modulo 4 KiB, the same position it has
 in the file. The safetensors library pads the header to a multiple of 8
 bytes, so the data is 8-byte aligned, as it is when the file is mapped with
-mmap, but often not 16-byte aligned. A caller that copies each tensor into
-storage of its own, as vLLM's weight loaders do, is not affected.
+mmap, but often not 16-byte aligned.
+
+What the caller does with the tensors decides whether that matters:
+
+- A caller that copies each tensor into storage of its own (vLLM's weight
+  loaders, and any engine that loads through ``load_weights``) gains nothing
+  from a better-aligned source. The default therefore moves nothing. On a
+  25 GiB checkpoint loaded the way vLLM loads it, the copier took 3.94-3.97 s
+  with no move, 3.99-4.05 s with a 16-byte move and 4.13-4.17 s with a
+  4096-byte move.
+- A caller that computes on the loaded tensors in place (a mixture-of-experts
+  loader that swaps expert weights without a second copy) can need a
+  page-aligned data section. On a Radeon Pro W7900 a fused MoE Triton kernel
+  ran at 4.81 ms on data at byte 280 of a page, 3.11 ms after a 16-byte move
+  and 2.26 ms after a 4096-byte move, the same as on a fresh allocation.
+  Such a caller should load files whose data section already starts on a
+  4096-byte boundary (pad the header when writing them; then nothing moves),
+  or ask for an alignment of 4096 so that a file that is not padded is
+  moved instead of silently running slower. A loader's copiers take it from
+  ``FASTSAFETENSORS_DMABUF_ALIGN``; code that builds a copier itself passes
+  ``align`` or calls ``set_align``.
+
+When an alignment above 1 is set and the data section is not on it, the
+copier moves each piece's bytes inside its own allocation after the reads
+complete, so the first byte of the tensor data lands on the alignment; each
+tensor is then aligned as its offset in the data section allows. The move
+cost 6-8 ms per GB in the load measured below. ``wait_io(noalign=True)`` skips the move
+whatever the setting. The ``gds`` copier, by contrast, always moves to the
+device pointer alignment (16 bytes with PyTorch).
 """
 
 from __future__ import annotations
@@ -108,6 +137,7 @@ from ..io_uring_dmabuf import (
     page_size,
     probe_dmabuf_registration,
     register_destination,
+    release_dedicated,
     release_regions,
 )
 from ..st_types import Device, DeviceType, DType
@@ -125,6 +155,8 @@ logger = init_logger(__name__)
 ALIGN = 4096
 _DEFAULT_IO_BYTES = 64 << 20
 _DEFAULT_QUEUE_DEPTH = 128
+# Largest temporary buffer for the alignment move (see _move).
+_MOVE_CHUNK_BYTES = 64 << 20
 _warned_fallback = False
 
 
@@ -140,6 +172,13 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
 
 def strict_mode() -> bool:
     return os.environ.get("FASTSAFETENSORS_DMABUF_STRICT", "0") == "1"
+
+
+def _check_align(align: int) -> None:
+    if align < 1 or align > ALIGN or align & (align - 1):
+        raise ValueError(
+            f"dmabuf alignment must be a power of two from 1 to {ALIGN}, got {align}"
+        )
 
 
 def _round_down(x: int) -> int:
@@ -165,6 +204,7 @@ class _Piece:
         "gbuf",
         "pad",
         "regions",
+        "shift",
         "staging",
     )
 
@@ -175,6 +215,8 @@ class _Piece:
         self.oversize = False
         self.gbuf: Optional[fstcpp.gds_device_buffer] = None
         self.pad = 0  # bytes between the allocation base and the I/O start
+        # bytes the alignment move displaced the data by (negative: down)
+        self.shift = 0
         self.regions: List[RegisteredRegion] = []
         # (gbuf, pad, file_off, length, regions) staging buffers of an
         # oversize piece; copied into gbuf after completion
@@ -201,6 +243,7 @@ class DmabufFileCopier(CopierInterface):
         register_bytes: Optional[int] = None,
         fallback_cache: Optional[List[CopierConstructFunc]] = None,
         nogds_options: Optional[Dict] = None,
+        align: Optional[int] = None,
     ):
         self.framework = framework
         self.metadata = metadata
@@ -228,6 +271,12 @@ class DmabufFileCopier(CopierInterface):
         # that falls back reads as the nogds copier would have read it.
         self._nogds_options = nogds_options or {}
         self.staging_copy_bytes = 0
+        # 1 moves nothing; see "Alignment" in the module docstring.
+        if align is None:
+            align = 1
+        _check_align(align)
+        self.align = align
+        self.align_move_bytes = 0
 
     # -- range selection ----------------------------------------------------
 
@@ -640,6 +689,78 @@ class DmabufFileCopier(CopierInterface):
                 self._free(sbuf)
             piece.staging.clear()
 
+    # -- alignment ----------------------------------------------------------
+
+    def set_align(self, align: int) -> None:
+        """Set the alignment of the tensor data for the next ``wait_io``.
+
+        A caller that computes on the loaded tensors in place sets 4096, so
+        that a file whose data section is not page-aligned is moved rather
+        than used slowly; a page-aligned file moves nothing.
+        """
+        _check_align(align)
+        self.align = align
+
+    def _move(self, dst: int, src: int, n: int) -> None:
+        """Copy ``n`` bytes from ``src`` to ``dst``; the ranges may overlap.
+
+        A device-to-device copy between overlapping ranges is undefined, so
+        the bytes go through a temporary buffer, chunk by chunk, in the
+        order that never reads a byte already overwritten.
+        """
+        if not self.is_device:
+            ctypes.memmove(dst, src, n)
+            return
+        chunk = min(n, _MOVE_CHUNK_BYTES)
+        with self._on_device():
+            tmp = dedicated_malloc(chunk, self.is_hip)
+            try:
+                offsets = range(0, n, chunk)
+                for off in reversed(offsets) if dst > src else offsets:
+                    length = min(chunk, n - off)
+                    device_memcpy(tmp, src + off, length, self.is_hip)
+                    device_memcpy(dst + off, tmp, length, self.is_hip)
+            finally:
+                release_dedicated(tmp)
+
+    def _align_pieces(self, pieces: List[_Piece]) -> None:
+        """Move each piece's tensor bytes so the data section is aligned.
+
+        The reads put file offset ``x`` at an address congruent to ``x``
+        modulo 4 KiB (see the module docstring). Displacing a piece's bytes
+        by ``shift``, with ``header_length + shift`` a multiple of
+        ``self.align``, puts every tensor at an address congruent to its
+        offset in the data section. The move goes down when the bytes below
+        the first tensor allow it and up otherwise. Every allocation has a
+        granule (at least 4 KiB) more than the span it reads, so one of the
+        two always fits.
+        """
+        miss = self.metadata.header_length % self.align
+        if miss == 0:
+            return
+        header_length = self.metadata.header_length
+        for piece in pieces:
+            used = [
+                (header_length + f.data_offsets[0], header_length + f.data_offsets[1])
+                for name, f in self.metadata.tensors.items()
+                if name in piece.names and f.data_offsets[0] < f.data_offsets[1]
+            ]
+            if not used or piece.gbuf is None:
+                continue
+            lo = min(a for a, _ in used)
+            hi = max(b for _, b in used)
+            base = piece.gbuf.get_base_address()
+            end = base + piece.gbuf.get_length()
+            src = piece.dest() + (lo - piece.file_lo)
+            if src - miss >= base:
+                shift = -miss
+            else:
+                shift = self.align - miss
+                assert src + (hi - lo) + shift <= end, "no room to align"
+            self._move(src + shift, src, hi - lo)
+            piece.shift = shift
+            self.align_move_bytes += hi - lo
+
     def wait_io(
         self,
         gbuf: fstcpp.gds_device_buffer,
@@ -671,6 +792,15 @@ class DmabufFileCopier(CopierInterface):
                 f"{self.metadata.src} needs {len(pieces)} pieces under the "
                 f"{self.register_bytes} byte registration cap"
             )
+        if not noalign:
+            try:
+                self._align_pieces(pieces)
+            except BaseException:
+                # The factory owns the first piece; free the others here.
+                for piece in extras:
+                    assert piece.gbuf is not None
+                    self._free(piece.gbuf)
+                raise
         tensors: Dict[str, TensorBase] = {}
         for index, piece in enumerate(pieces):
             piece_buf = piece.gbuf
@@ -685,7 +815,7 @@ class DmabufFileCopier(CopierInterface):
                     self.metadata._get_tensors(
                         piece_buf,
                         self.device,
-                        piece.file_lo - piece.pad,
+                        piece.file_lo - piece.pad - piece.shift,
                         dtype=dtype,
                         names=piece.names,
                         owner=owner if extra_owner is None else extra_owner,
@@ -788,6 +918,11 @@ def new_dmabuf_file_copier(
     register_bytes: Optional[int] = None
     if os.environ.get("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", "").strip():
         register_bytes = _env_int("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", 0)
+    # None keeps the default of 1: no move.
+    align: Optional[int] = None
+    if os.environ.get("FASTSAFETENSORS_DMABUF_ALIGN", "").strip():
+        align = _env_int("FASTSAFETENSORS_DMABUF_ALIGN", 0)
+        _check_align(align)
     ring = _new_ring(queue_depth)
 
     fallback_cache: List[CopierConstructFunc] = []
@@ -805,6 +940,7 @@ def new_dmabuf_file_copier(
             register_bytes=register_bytes,
             fallback_cache=fallback_cache,
             nogds_options=kwargs,
+            align=align,
         )
 
     # Keep the ring alive as long as the constructor is referenced by the loader.

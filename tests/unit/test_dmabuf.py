@@ -515,11 +515,54 @@ def misaligned_file(tmp_dir):
     return path
 
 
-def test_dmabuf_keeps_file_offsets(framework, misaligned_file, fstcpp_log):
-    """Data stays at the file's offsets modulo 4 KiB, as the reads placed
-    it, and every value still matches the nogds reader."""
+@pytest.mark.parametrize("cap_kib", [None, 16])
+@pytest.mark.parametrize("align", [16, 4096])
+def test_dmabuf_aligns_tensor_data(
+    framework, misaligned_file, monkeypatch, fstcpp_log, cap_kib, align
+):
+    """Tensor data that starts off the alignment is moved onto it, in one
+    piece or several, and every value still matches the nogds reader."""
     from fastsafetensors.common import SafeTensorsMetadata
 
+    if cap_kib is not None:
+        monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(cap_kib << 10))
+        monkeypatch.setenv("FASTSAFETENSORS_DMABUF_IO_BYTES", str(8 * 1024))
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_ALIGN", str(align))
+    want = align
+    meta = SafeTensorsMetadata.from_file(misaligned_file, framework)
+    assert meta.header_length % 4096 == 280
+    ref = _reference(framework, misaligned_file)
+    loader, fb = _load_all(framework, misaligned_file)
+    try:
+        assert set(fb.key_to_rank_lidx) == set(ref)
+        checked = 0
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+            off = meta.tensors[name].data_offsets[0]
+            if expect.numel() == 0:
+                continue
+            ptr = fb.get_tensor(name).data_ptr()
+            assert ptr % want == off % want, (name, ptr % want, off % want)
+            checked += 1
+        assert checked == len(ref) - 1
+    finally:
+        fb.close()
+        loader.close()
+
+
+@pytest.mark.parametrize("align", [None, "1"])
+def test_dmabuf_default_keeps_file_offsets(
+    framework, misaligned_file, monkeypatch, fstcpp_log, align
+):
+    """By default, and with an alignment of 1, nothing moves: data stays at
+    the file's offsets modulo 4 KiB, as the reads placed it, and every value
+    still matches the nogds reader."""
+    from fastsafetensors.common import SafeTensorsMetadata
+
+    if align is None:
+        monkeypatch.delenv("FASTSAFETENSORS_DMABUF_ALIGN", raising=False)
+    else:
+        monkeypatch.setenv("FASTSAFETENSORS_DMABUF_ALIGN", align)
     meta = SafeTensorsMetadata.from_file(misaligned_file, framework)
     ref = _reference(framework, misaligned_file)
     loader, fb = _load_all(framework, misaligned_file)
@@ -534,6 +577,54 @@ def test_dmabuf_keeps_file_offsets(framework, misaligned_file, fstcpp_log):
     finally:
         fb.close()
         loader.close()
+
+
+def test_dmabuf_set_align_moves_for_in_place_callers(
+    framework, misaligned_file, monkeypatch, fstcpp_log
+):
+    """A caller that drives the copier itself asks for 4096 with set_align;
+    the data section then starts on a page and values are unchanged."""
+    from fastsafetensors.allocation import SharedDeviceAllocation
+    from fastsafetensors.common import SafeTensorsMetadata
+
+    monkeypatch.delenv("FASTSAFETENSORS_DMABUF_ALIGN", raising=False)
+    meta = SafeTensorsMetadata.from_file(misaligned_file, framework)
+    ref = _reference(framework, misaligned_file)
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [misaligned_file]})
+    copier = loader.copier_constructor(meta, loader.device, loader.framework)
+    assert copier.align == 1
+    copier.set_align(4096)
+    with pytest.raises(ValueError):
+        copier.set_align(24)
+    gbuf = copier.submit_io(True, 1 << 30)
+    owner = SharedDeviceAllocation(gbuf, loader.framework, loader.device)
+    tensors = {}
+    try:
+        tensors = copier.wait_io(gbuf, owner=owner)
+        assert copier.align_move_bytes > 0
+        for name, expect in ref.items():
+            t = tensors[name].get_raw()
+            assert t.dtype == expect.dtype and t.equal(expect), name
+            if expect.numel() == 0:
+                continue
+            off = meta.tensors[name].data_offsets[0]
+            assert t.data_ptr() % 4096 == off % 4096, name
+    finally:
+        tensors = None
+        owner.release()
+        loader.close()
+
+
+@pytest.mark.parametrize("value", ["3", "8192", "0"])
+def test_dmabuf_align_rejects_bad_values(framework, monkeypatch, value):
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_ALIGN", value)
+    with pytest.raises(ValueError):
+        SafeTensorsFileLoader(
+            SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+        )
 
 
 @pytest.mark.parametrize("strict", [True, False])

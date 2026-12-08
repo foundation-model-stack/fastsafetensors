@@ -193,10 +193,52 @@ pads the header to a multiple of 8 bytes, so the data is 8-byte aligned, as
 it is when the file is mapped with mmap, but for many checkpoints it starts
 at, for example, byte 280 of a page, which is not 16-byte aligned. The
 `nogds` copier instead copies the data section to the start of its own
-allocation, and the `gds` copier moves it to 16 bytes. The dmabuf copier
-leaves the data where the reads put it. An engine that copies each tensor
-into its own parameters, as vLLM's `--load-format fastsafetensors` does, is
-not affected by the source alignment.
+allocation, and the `gds` copier moves it to 16 bytes.
+
+The dmabuf copier moves nothing by default, because the right alignment
+depends on what the caller does with the tensors:
+
+| Caller | Setting | Why |
+|---|---|---|
+| An engine that copies each tensor into its own parameters: vLLM's `--load-format fastsafetensors`, and other engines that load through `load_weights` | default (no move) | The engine's parameters are fresh, aligned allocations; the source alignment does not matter, and a move only adds a device copy |
+| A loader that computes on the loaded tensors in place, such as a mixture-of-experts (MoE) server that swaps expert weights without a second copy | data section packed at 4096 bytes; otherwise `align=4096` | Fused kernels can run much slower on data that is not page-aligned |
+| A caller that needs the `gds` contract | `FASTSAFETENSORS_DMABUF_ALIGN=16` | Same placement as the `gds` copier |
+
+Measured on a Radeon Pro W7900 with a 25.3 GiB BF16 checkpoint (11 shards,
+four with data at 8 modulo 16), loaded the way vLLM loads it
+(`ParallelLoader`, copy into preallocated parameters, cold page cache,
+medians of three loads in each of two runs):
+
+| Alignment | dmabuf load time | Cost of the move |
+|---|---|---|
+| 1, the default | 3.942 / 3.966 s | none |
+| 16 | 3.995 / 4.049 s | +53 / +83 ms |
+| 4096 | 4.171 / 4.134 s | +229 / +168 ms |
+
+And a fused MoE Triton kernel at 1,024 tokens on a 384 MiB expert layer
+used in place after the load:
+
+| Data section starts at | Alignment | Bytes moved | Kernel time |
+|---|---|---|---|
+| byte 280 of a page | 1 | 0 | 4.81 ms |
+| byte 280 of a page | 16 | 384 MiB | 3.11 ms |
+| byte 280 of a page | 4096 | 384 MiB | 2.26 ms |
+| byte 0 of a page (packed) | any | 0 | 2.25-2.26 ms |
+| (a fresh copy of the same weights) | | | 2.26-2.27 ms |
+
+So 16 bytes recovers only part of the kernel slowdown, while a page-aligned
+data section matches a fresh allocation. The cheapest page-aligned layout
+is a file written with its header padded so that the data section starts at
+a multiple of 4096, as `save_sharded(..., header_align=4096)` writes it: then
+nothing moves at any setting. A caller that uses
+tensors in place should still ask for 4096, so that a file that is not
+padded is moved (6-8 ms per GB, from the 4096 row above) rather than
+silently used slowly.
+
+A loader's copiers take the alignment from `FASTSAFETENSORS_DMABUF_ALIGN`
+(a power of two from 1 to 4096). Code that builds a `DmabufFileCopier`
+itself can pass `align` or call `set_align(4096)` before `wait_io`.
+`wait_io(noalign=True)` skips the move whatever the setting.
 
 On Linux with libnuma and known GPU NUMA topology, `set_numa=True` places
 nogds workers on the GPU's CPU node and prefers that node for their memory.
