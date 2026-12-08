@@ -893,8 +893,8 @@ class ParallelLoader(PipelineParallel):
                          non-resident tensor before requesting the next tensor.
                          Under broadcast, it must be a pure function of the name
                          with identical results on every rank.
-        overlap_io (bool): Prepare NoGDS / Unified O_DIRECT views during DMA,
-                         and wait only for
+        overlap_io (bool): Prepare NoGDS / Unified O_DIRECT and DMA-BUF views
+                         during DMA, and wait only for
                          each requested tensor. Default True. Unsupported copiers
                          retain whole-batch waits. False disables this overlap.
         use_fgds (bool): If True, use FGDS (alternative GPU Direct Storage) instead
