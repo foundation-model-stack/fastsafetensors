@@ -775,3 +775,254 @@ def test_select_copier_replaces_unavailable_dmabuf_with_nogds(framework, monkeyp
     )
     device = Device(type=DeviceType.CPU)
     assert registry.select_copier("dmabuf", device, framework=framework) == "nogds"
+
+
+@pytest.fixture
+def shard_files(tmp_dir):
+    """Three shards of small tensors, each below a 16 KiB registration cap."""
+    import torch
+    from safetensors.torch import save_file
+
+    torch.manual_seed(5)
+    paths = []
+    for shard in range(3):
+        tensors = {
+            f"s{shard}.t{i}": torch.randn((2 + i) * 1024 // 2, dtype=torch.bfloat16)
+            for i in range(5)
+        }
+        tensors[f"s{shard}.empty"] = torch.empty(0, dtype=torch.bfloat16)
+        path = os.path.join(tmp_dir, f"inflight-{shard}.safetensors")
+        save_file(tensors, path)
+        paths.append(path)
+    return paths
+
+
+@pytest.fixture
+def ring_calls(monkeypatch):
+    """Record the user_data of every queued read and every waited read."""
+    queued, waited = [], []
+    real_read, real_wait = IoUring.read_fixed, IoUring.wait
+
+    def read_fixed(self, *args, **kwargs):
+        user_data = real_read(self, *args, **kwargs)
+        queued.append(user_data)
+        return user_data
+
+    def wait(self, user_data):
+        waited.append(user_data)
+        return real_wait(self, user_data)
+
+    monkeypatch.setattr(IoUring, "read_fixed", read_fixed)
+    monkeypatch.setattr(IoUring, "wait", wait)
+    return queued, waited
+
+
+def test_dmabuf_views_before_reads_complete(
+    framework, shard_files, monkeypatch, ring_calls
+):
+    """With readiness the views exist before any read is waited for, and a
+    tensor waits only for the reads that cover it."""
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_IO_BYTES", "4096")
+    queued, waited = ring_calls
+    path = shard_files[0]
+    ref = _reference(framework, path)
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [path]})
+    fb = loader.copy_files_to_device(allow_inflight=True)
+    try:
+        assert len(queued) > 4 and waited == []
+        last = "s0.t4"
+        assert _same(framework, fb, last, ref[last])
+        assert 0 < len(waited) < len(queued)
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+        assert sorted(waited) == sorted(queued)
+    finally:
+        fb.close()
+        loader.close()
+
+
+@pytest.mark.parametrize("queue_size", [-1, 0, 2])
+@pytest.mark.parametrize("cap_kib", [None, 16])
+def test_dmabuf_parallel_loader_reads_in_flight(
+    framework, shard_files, monkeypatch, fstcpp_log, queue_size, cap_kib
+):
+    """ParallelLoader with overlap_io: one shard per batch, the next shard's
+    reads queued while the current shard is consumed, in one or several
+    pieces per shard."""
+    from fastsafetensors import ParallelLoader
+
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_IO_BYTES", "4096")
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_STRICT", "1")
+    if cap_kib is not None:
+        monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(cap_kib << 10))
+    ref = {}
+    for path in shard_files:
+        ref.update(_reference(framework, path))
+    pl = ParallelLoader(
+        pg=None,
+        hf_weights_files=shard_files,
+        device="cpu",
+        copier_type="dmabuf",
+        queue_size=queue_size,
+        use_tqdm_on_load=False,
+        framework=framework.get_name(),
+    )
+    seen = {}
+    try:
+        for name, tensor in pl.iterate_weights():
+            seen[name] = tensor
+    finally:
+        pl.close()
+    assert set(seen) == set(ref)
+    import torch
+
+    for name, expect in ref.items():
+        assert torch.equal(seen[name], expect), name
+
+
+@pytest.mark.parametrize("case", ["oversize", "align"])
+def test_dmabuf_work_after_reads_keeps_blocking_path(
+    framework, big_file, misaligned_file, monkeypatch, ring_calls, case
+):
+    """A staged oversize tensor or an alignment move runs after the reads, so
+    those loads wait for every read before the views exist."""
+    queued, waited = ring_calls
+    if case == "oversize":
+        path = big_file
+        monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(16 * 1024))
+    else:
+        path = misaligned_file
+        monkeypatch.setenv("FASTSAFETENSORS_DMABUF_ALIGN", "16")
+    ref = _reference(framework, path)
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [path]})
+    fb = loader.copy_files_to_device(allow_inflight=True)
+    try:
+        assert queued and sorted(waited) == sorted(queued)
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+    finally:
+        fb.close()
+        loader.close()
+
+
+def test_dmabuf_failed_views_drain_reads_before_freeing(
+    framework, shard_files, monkeypatch, ring_calls
+):
+    """When building the views fails, every read in flight completes before
+    any piece is freed, and the pieces not yet viewed are freed too."""
+    from fastsafetensors.common import SafeTensorsMetadata
+
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_IO_BYTES", "4096")
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_REGISTER_BYTES", str(16 * 1024))
+    queued, waited = ring_calls
+    real_get = SafeTensorsMetadata._get_tensors
+    calls = []
+
+    def get_tensors(self, *args, **kwargs):
+        calls.append(kwargs.get("names"))
+        if len(calls) == 2:
+            raise RuntimeError("injected view failure")
+        return real_get(self, *args, **kwargs)
+
+    monkeypatch.setattr(SafeTensorsMetadata, "_get_tensors", get_tensors)
+    op = type(framework)
+    real_free = op.free_tensor_memory
+    drained_at_free = []
+
+    def free(self, gbuf, dev):
+        drained_at_free.append(set(waited) >= set(queued))
+        return real_free(self, gbuf, dev)
+
+    monkeypatch.setattr(op, "free_tensor_memory", free)
+    before = framework.get_mem_used()
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [shard_files[0]]})
+    try:
+        with pytest.raises(RuntimeError, match="injected view failure"):
+            loader.copy_files_to_device(allow_inflight=True)
+    finally:
+        loader.close()
+    assert len(calls) == 2, "the load needs at least three pieces"
+    assert drained_at_free and all(drained_at_free)
+    assert framework.get_mem_used() == before
+
+
+def test_dmabuf_inflight_read_failure_reaches_its_tensor(
+    framework, shard_files, monkeypatch
+):
+    """A failed read fails the tensors it covers, not the others, and close
+    still drains every read and reports the failure."""
+    import errno
+
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_IO_BYTES", "4096")
+    queued = []
+    real_read, real_wait = IoUring.read_fixed, IoUring.wait
+
+    def read_fixed(self, *args, **kwargs):
+        user_data = real_read(self, *args, **kwargs)
+        queued.append(user_data)
+        return user_data
+
+    def wait(self, user_data):
+        res = real_wait(self, user_data)
+        return -errno.EIO if user_data == queued[-1] else res
+
+    monkeypatch.setattr(IoUring, "read_fixed", read_fixed)
+    monkeypatch.setattr(IoUring, "wait", wait)
+    path = shard_files[0]
+    ref = _reference(framework, path)
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [path]})
+    fb = loader.copy_files_to_device(allow_inflight=True)
+    try:
+        assert _same(framework, fb, "s0.t0", ref["s0.t0"])
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="read failed"):
+                fb.get_tensor("s0.t4")
+    finally:
+        with pytest.raises(RuntimeError, match="Input/output error"):
+            fb.close()
+        loader.close()
+
+
+def test_dmabuf_reads_files_on_one_device_in_order(framework, shard_files, monkeypatch):
+    """Files on one device are read one after another: with one read in
+    flight per device, every read of the first file is issued before any
+    read of the second."""
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_IO_BYTES", "4096")
+    monkeypatch.setenv("FASTSAFETENSORS_DMABUF_DEVICE_BYTES", "4096")
+    issued = []
+    real = IoUring._write_sqe
+
+    def write_sqe(self, user_data, fd, *args):
+        issued.append(os.readlink(f"/proc/self/fd/{fd}"))
+        return real(self, user_data, fd, *args)
+
+    monkeypatch.setattr(IoUring, "_write_sqe", write_sqe)
+    first, second = shard_files[:2]
+    ref = {**_reference(framework, first), **_reference(framework, second)}
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", copier_type="dmabuf", framework=framework.get_name()
+    )
+    loader.add_filenames({0: [first, second]})
+    fb = loader.copy_files_to_device(allow_inflight=True)
+    try:
+        for name, expect in ref.items():
+            assert _same(framework, fb, name, expect), name
+    finally:
+        fb.close()
+        loader.close()
+    names = [os.path.basename(p) for p in issued]
+    switch = names.index(os.path.basename(second))
+    assert switch > 1 and set(names[:switch]) == {os.path.basename(first)}
+    assert set(names[switch:]) == {os.path.basename(second)}

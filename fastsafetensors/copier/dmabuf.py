@@ -71,6 +71,10 @@ Environment variables:
   choice. Where this copier cannot run, that choice stands.
 - ``FASTSAFETENSORS_DMABUF_IO_BYTES``: bytes per ``READ_FIXED`` (default 64 MiB).
 - ``FASTSAFETENSORS_DMABUF_QUEUE_DEPTH``: reads kept in flight (default 128).
+- ``FASTSAFETENSORS_DMABUF_DEVICE_BYTES``: bytes kept in flight per file
+  system device (default 512 MiB). Reads of the files on one device are
+  issued in order, so a drive reads one file after another instead of
+  several at once.
 - ``FASTSAFETENSORS_DMABUF_REGISTER_BYTES``: per-registration cap (default
   4 GiB - 2 MiB). Early versions of the kernel series refuse more than
   1 GiB (1073741824).
@@ -114,6 +118,18 @@ tensor is then aligned as its offset in the data section allows. The move
 cost 6-8 ms per GB in the load measured below. ``wait_io(noalign=True)`` skips the move
 whatever the setting. The ``gds`` copier, by contrast, always moves to the
 device pointer alignment (16 bytes with PyTorch).
+
+Reads in flight. A loader that asks for tensor readiness
+(``ParallelLoader`` with its default ``overlap_io=True``) gets the views as
+soon as the reads are queued, and each tensor waits only for the reads that
+cover it. The loader can then queue the next file's reads while the current
+file is consumed, so files on different drives are read at the same time
+even with one file per batch. A load that needs work after its reads (a
+tensor staged above the registration cap, or an alignment move) waits for
+all of its reads before it returns the views. Each tensor request also
+collects the reads that have finished, so the reads of the next file, held
+back so that its drive reads one file after another, keep being issued
+while the current file is consumed.
 """
 
 from __future__ import annotations
@@ -123,8 +139,19 @@ import ctypes
 import errno
 import os
 import platform
+import threading
 import warnings
-from typing import ContextManager, Dict, List, Optional, Set, Tuple
+from bisect import bisect_right
+from operator import itemgetter
+from typing import (
+    Callable,
+    ContextManager,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from .. import cpp as fstcpp
 from ..allocation import SharedDeviceAllocation
@@ -159,9 +186,11 @@ logger = init_logger(__name__)
 ALIGN = 4096
 _DEFAULT_IO_BYTES = 64 << 20
 _DEFAULT_QUEUE_DEPTH = 128
+_DEFAULT_DEVICE_BYTES = 512 << 20
 # Largest temporary buffer for the alignment move (see _move).
 _MOVE_CHUNK_BYTES = 64 << 20
 _warned_fallback = False
+_read_end = itemgetter(1)
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -264,6 +293,8 @@ class DmabufFileCopier(CopierInterface):
         self.is_device = device.type in (DeviceType.CUDA, DeviceType.GPU)
         self.is_hip = bool(fstcpp.is_hip_found()) if self.is_device else False
         self.fd = -1
+        # The file system device: reads of one device form one ring stream.
+        self._stream: Optional[int] = None
         self.pieces: List[_Piece] = []
         self.reqs: List[Tuple[int, int, int]] = []  # (user_data, file_off, length)
         self.byte_ranges: Optional[List[Tuple[int, int]]] = None
@@ -281,6 +312,17 @@ class DmabufFileCopier(CopierInterface):
         _check_align(align)
         self.align = align
         self.align_move_bytes = 0
+        # Tensor readiness (see "Reads in flight" in the module docstring).
+        self._readiness = False
+        # The views were returned while reads may still be in flight.
+        self._views_inflight = False
+        # Serializes wait_tensor and finish_io, which can run on two threads.
+        self._wait_lock = threading.Lock()
+        # (file_off, end, user_data) of every read, in file order.
+        self._read_index: List[Tuple[int, int, int]] = []
+        # Results of reads that wait_tensor has already collected.
+        self._results: Dict[int, int] = {}
+        self._piece_of: Dict[str, _Piece] = {}
 
     # -- range selection ----------------------------------------------------
 
@@ -345,6 +387,8 @@ class DmabufFileCopier(CopierInterface):
             )
         else:
             fallback.set_byte_ranges(self.byte_ranges)
+        if self._readiness and not fallback.enable_tensor_readiness():
+            raise RuntimeError("dmabuf fallback does not support tensor readiness")
         self._fallback = fallback
         return fallback
 
@@ -487,6 +531,7 @@ class DmabufFileCopier(CopierInterface):
                     region.slot,
                     region.buf_off + (dest - region.dev_start),
                     req_len,
+                    stream=self._stream,
                 )
                 self.reqs.append((user_data, count, req_len))
                 count += req_len
@@ -557,6 +602,7 @@ class DmabufFileCopier(CopierInterface):
                     f"{self.metadata.src}: filesystem rejected O_DIRECT"
                 ).submit_io(use_buf_register, max_copy_block_size)
             raise
+        self._stream = os.fstat(self.fd).st_dev
         self.io_bytes = min(self.io_bytes, _round_down(max(max_copy_block_size, ALIGN)))
         with self._on_device():
             return self._submit_pieces(use_buf_register, max_copy_block_size)
@@ -633,6 +679,14 @@ class DmabufFileCopier(CopierInterface):
 
     # -- completion ---------------------------------------------------------
 
+    def _read_failure(self, off: int, length: int, res: int) -> Optional[str]:
+        needed = max(0, min(self.metadata.size_bytes, off + length) - off)
+        if res < 0:
+            return f"offset={off} len={length}: {os.strerror(-res)} (errno {-res})"
+        if res < needed:
+            return f"offset={off} len={length}: short read {res} < {needed}"
+        return None
+
     def finish_io(self) -> None:
         if self._fallback is not None:
             try:
@@ -640,20 +694,39 @@ class DmabufFileCopier(CopierInterface):
             finally:
                 self._fallback = None
             return
+        if not self._readiness:
+            self._finish_reads()
+            return
+        with self._wait_lock:
+            try:
+                self._finish_reads()
+            finally:
+                # wait_io, which takes the pieces in the blocking path, does
+                # not follow; the views own them once prepare_tensors ran.
+                pieces, self.pieces = self.pieces, []
+                if not self._views_inflight:
+                    # The loader failed before prepare_tensors; the first
+                    # piece is its buffer, the others belong to nobody.
+                    for piece in pieces[1:]:
+                        if piece.gbuf is not None:
+                            self._free(piece.gbuf)
+                            piece.gbuf = None
+                self._views_inflight = False
+                self._read_index = []
+                self._results.clear()
+                self._piece_of = {}
+
+    def _finish_reads(self) -> None:
         failures: List[str] = []
-        data_end = self.metadata.size_bytes
         try:
             for user_data, off, length in self.reqs:
-                res = self.ring.wait(user_data)
-                needed = max(0, min(data_end, off + length) - off)
-                if res < 0:
-                    failures.append(
-                        f"offset={off} len={length}: {os.strerror(-res)} (errno {-res})"
-                    )
-                elif res < needed:
-                    failures.append(
-                        f"offset={off} len={length}: short read {res} < {needed}"
-                    )
+                if user_data in self._results:
+                    res = self._results.pop(user_data)
+                else:
+                    res = self.ring.wait(user_data)
+                failure = self._read_failure(off, length, res)
+                if failure is not None:
+                    failures.append(failure)
         finally:
             self.reqs.clear()
             error = self._release_registrations()
@@ -778,8 +851,20 @@ class DmabufFileCopier(CopierInterface):
             )
             self._fallback = None
             return fallback_tensors
-        self.finish_io()
+        self._finish_reads()
         pieces, self.pieces = self.pieces, []
+        return self._tensors_from(pieces, gbuf, dtype, noalign, owner)
+
+    def _tensors_from(
+        self,
+        pieces: List[_Piece],
+        gbuf: fstcpp.gds_device_buffer,
+        dtype: DType,
+        noalign: bool,
+        owner: Optional[SharedDeviceAllocation],
+        drain: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, TensorBase]:
+        """Build the views of ``pieces``; ``drain`` waits for reads in flight."""
         if not pieces:
             return {}
         assert pieces[0].gbuf is gbuf
@@ -826,6 +911,10 @@ class DmabufFileCopier(CopierInterface):
                     )
                 )
             except BaseException:
+                if drain is not None:
+                    # Reads may still write into these pieces; wait for them
+                    # before any piece is released.
+                    drain()
                 # Nobody owns the pieces not yet viewed; free them.
                 for later in pieces[index + 1 :]:
                     if later.gbuf is not None:
@@ -838,12 +927,109 @@ class DmabufFileCopier(CopierInterface):
                     extra_owner.release()
         return tensors
 
+    # -- tensor readiness ---------------------------------------------------
 
-def _new_ring(queue_depth: int) -> IoUring:
+    def enable_tensor_readiness(self) -> bool:
+        self._readiness = True
+        return True
+
+    def _needs_blocking_wait(self, owner: Optional[SharedDeviceAllocation]) -> bool:
+        """Whether the views must wait for every read before they exist."""
+        if any(piece.staging for piece in self.pieces):
+            return True  # staged bytes are copied after the reads complete
+        if self.align > 1 and self.metadata.header_length % self.align:
+            return True  # the alignment move runs after the reads complete
+        # Borrowed views need one piece; wait_io frees the others and raises.
+        return owner is None and len(self.pieces) > 1
+
+    def prepare_tensors(
+        self,
+        gbuf: fstcpp.gds_device_buffer,
+        owner: Optional[SharedDeviceAllocation] = None,
+    ) -> Dict[str, TensorBase]:
+        if self._fallback is not None:
+            return self._fallback.prepare_tensors(gbuf, owner=owner)
+        if self._needs_blocking_wait(owner):
+            return self.wait_io(gbuf, owner=owner)
+        self._read_index = sorted(
+            (off, off + length, user_data) for user_data, off, length in self.reqs
+        )
+        self._piece_of = {name: piece for piece in self.pieces for name in piece.names}
+        self._views_inflight = True
+        try:
+            return self._tensors_from(
+                list(self.pieces),
+                gbuf,
+                DType.AUTO,
+                noalign=True,
+                owner=owner,
+                drain=self._drain_reads,
+            )
+        except BaseException:
+            # Drain before the views' memory can be released.
+            self._drain_reads()
+            raise
+
+    def _drain_reads(self) -> None:
+        """Wait for every read; keep the results for ``finish_io``."""
+        for user_data, _off, _length in self.reqs:
+            if user_data not in self._results:
+                try:
+                    self._results[user_data] = self.ring.wait(user_data)
+                except Exception:
+                    pass
+
+    def wait_tensor(self, name: str) -> None:
+        if self._fallback is not None:
+            self._fallback.wait_tensor(name)
+            return
+        frame = self.metadata.tensors[name]
+        start = self.metadata.header_length + frame.data_offsets[0]
+        end = self.metadata.header_length + frame.data_offsets[1]
+        with self._wait_lock:
+            if not self._views_inflight:
+                return  # the blocking path already waited for every read
+            if name not in self._piece_of:
+                raise ValueError(f"tensor {name} includes unread bytes")
+            # Keep the next file's held-back reads issued (see "Reads in
+            # flight" in the module docstring).
+            self.ring.poll()
+            if start == end:
+                return
+            # Reads are in file order, and adjacent pieces can read the
+            # same page; start at the first read that ends after the
+            # tensor's first byte.
+            index = bisect_right(self._read_index, start, key=_read_end)
+            covered = start
+            while covered < end and index < len(self._read_index):
+                lo, hi, user_data = self._read_index[index]
+                if lo > covered:
+                    break
+                res = self._results.get(user_data)
+                if res is None:
+                    res = self.ring.wait(user_data)
+                    self._results[user_data] = res
+                failure = self._read_failure(lo, hi - lo, res)
+                if failure is not None:
+                    raise RuntimeError(
+                        f"dmabuf copier: read failed on {self.metadata.src}: {failure}"
+                    )
+                covered = min(end, hi)
+                index += 1
+            if covered != end:
+                raise ValueError(f"tensor {name} includes unread bytes")
+
+
+def _new_ring(queue_depth: int, stream_depth: Optional[int] = None) -> IoUring:
     entries = 1
     while entries < queue_depth:
         entries <<= 1
-    return IoUring(entries=entries, buffer_slots=128, max_inflight=queue_depth)
+    return IoUring(
+        entries=entries,
+        buffer_slots=128,
+        max_inflight=queue_depth,
+        stream_depth=stream_depth,
+    )
 
 
 def _unavailable(reason: str) -> bool:
@@ -927,7 +1113,12 @@ def new_dmabuf_file_copier(
     if os.environ.get("FASTSAFETENSORS_DMABUF_ALIGN", "").strip():
         align = _env_int("FASTSAFETENSORS_DMABUF_ALIGN", 0)
         _check_align(align)
-    ring = _new_ring(queue_depth)
+    device_bytes = _env_int(
+        "FASTSAFETENSORS_DMABUF_DEVICE_BYTES", _DEFAULT_DEVICE_BYTES
+    )
+    ring = _new_ring(
+        queue_depth, max(1, device_bytes // _round_down(max(io_bytes, ALIGN)))
+    )
 
     fallback_cache: List[CopierConstructFunc] = []
 

@@ -39,8 +39,8 @@ import mmap
 import os
 import struct
 import threading
-from collections import deque
-from typing import Deque, Dict, Iterator, List, Optional, Tuple
+from collections import Counter, deque
+from typing import Deque, Dict, Hashable, Iterator, List, Optional, Tuple
 
 from . import cpp as fstcpp
 
@@ -199,10 +199,16 @@ class IoUring:
     reaped the completion it waits for, it could block for one that never
     comes.
 
-    At most ``max_inflight`` reads are in flight (by default as many as the
-    submission queue holds). Reads beyond that wait in the ring, in the
-    order they were queued, and are issued as earlier ones complete, so
-    queueing a read never blocks.
+    Reads join a *stream*, issued in the order they were queued, with at
+    most ``stream_depth`` of a stream in flight, and at most
+    ``max_inflight`` in flight in all. Reads beyond those limits wait in
+    the stream and are issued as earlier ones complete, so queueing never
+    blocks. A caller that puts each drive's reads in one stream reads that
+    drive's files in order instead of interleaving them, which some drives
+    serve markedly slower. Completions are collected only when a thread
+    calls into the ring, so a caller that consumes one file while the next
+    is read calls ``poll()`` (``wait()`` does too) to keep the next file's
+    reads issued.
     """
 
     def __init__(
@@ -210,11 +216,14 @@ class IoUring:
         entries: int = 64,
         buffer_slots: int = 64,
         max_inflight: Optional[int] = None,
+        stream_depth: Optional[int] = None,
     ):
         if entries <= 0 or buffer_slots <= 0:
             raise ValueError("entries and buffer_slots must be positive")
         if max_inflight is not None and max_inflight <= 0:
             raise ValueError("max_inflight must be positive")
+        if stream_depth is not None and stream_depth <= 0:
+            raise ValueError("stream_depth must be positive")
         params = _IoUringParams()
         params.flags = IORING_SETUP_CQSIZE
         params.cq_entries = entries * 2
@@ -289,8 +298,11 @@ class IoUring:
         self.pending = 0
         self.inflight = 0
         self._completions: Dict[int, int] = {}
-        # Reads not yet issued: (user_data, fd, file_off, slot, buf_addr, length).
-        self._queued: Deque[Tuple[int, int, int, int, int, int]] = deque()
+        # Reads not yet issued, per stream: (user_data, fd, off, slot, addr, len).
+        self._streams: Dict[Hashable, Deque[Tuple[int, int, int, int, int, int]]] = {}
+        self._stream_inflight: Counter = Counter()
+        self._stream_of: Dict[int, Hashable] = {}
+        self.stream_depth = stream_depth
         self._next_user_data = 1
         self.buffer_slots = buffer_slots
         self._free_slots: List[int] = list(range(buffer_slots))
@@ -385,9 +397,15 @@ class IoUring:
     # -- submission ---------------------------------------------------------
 
     def read_fixed(
-        self, fd: int, file_off: int, slot: int, buf_addr: int, length: int
+        self,
+        fd: int,
+        file_off: int,
+        slot: int,
+        buf_addr: int,
+        length: int,
+        stream: Hashable = None,
     ) -> int:
-        """Queue ``READ_FIXED`` and return its ``user_data`` token.
+        """Queue ``READ_FIXED`` on ``stream`` and return its ``user_data`` token.
 
         ``buf_addr`` is the byte offset into the DMA-BUF for a DMA-BUF slot,
         or the absolute host address for a host slot. ``submit()`` hands the
@@ -398,15 +416,27 @@ class IoUring:
         with self._lock:
             user_data = self._next_user_data
             self._next_user_data += 1
-            self._queued.append((user_data, fd, file_off, slot, buf_addr, length))
+            queue = self._streams.setdefault(stream, deque())
+            queue.append((user_data, fd, file_off, slot, buf_addr, length))
             self._issue()
             return user_data
 
     def _issue(self) -> None:
-        """Move queued reads into the submission queue, within the limit."""
-        queue = self._queued
-        while queue and self.inflight + self.pending < self.max_inflight:
-            self._write_sqe(*queue.popleft())
+        """Move queued reads into the submission queue, within the limits."""
+        for stream in list(self._streams):
+            queue = self._streams[stream]
+            while queue and self.inflight + self.pending < self.max_inflight:
+                if (
+                    self.stream_depth is not None
+                    and self._stream_inflight[stream] >= self.stream_depth
+                ):
+                    break
+                user_data, fd, file_off, slot, buf_addr, length = queue.popleft()
+                self._write_sqe(user_data, fd, file_off, slot, buf_addr, length)
+                self._stream_inflight[stream] += 1
+                self._stream_of[user_data] = stream
+            if not queue:
+                del self._streams[stream]
 
     def _write_sqe(
         self,
@@ -485,6 +515,7 @@ class IoUring:
             user_data, res, _flags = struct.unpack_from("=QiI", self._cq_mm, off)
             self._completions[user_data] = res
             self.inflight -= 1
+            self._stream_inflight[self._stream_of.pop(user_data, None)] -= 1
             head = (head + 1) & 0xFFFFFFFF
         fstcpp.ring_store_release(self._cq_base + self._cq_head_off, head)
         self._issue()
@@ -529,9 +560,23 @@ class IoUring:
             if rc < 0 and err != errno.EINTR:
                 raise OSError(err, f"io_uring_enter(wait): {os.strerror(err)}")
 
+    def poll(self) -> None:
+        """Collect finished reads and issue held-back ones, without blocking."""
+        with self._lock:
+            self._poll_locked()
+
+    def _poll_locked(self) -> None:
+        if not self._waiting:
+            # Otherwise the thread waiting in the kernel reaps.
+            self._reap()
+        self._submit_locked()
+
     def wait(self, user_data: int) -> int:
         """Block until the read ``user_data`` completed and return its result."""
         with self._lock:
+            # Issue what earlier completions made room for, even when this
+            # read has already been collected.
+            self._poll_locked()
             self._wait_until(
                 lambda: user_data in self._completions, f"request {user_data}"
             )

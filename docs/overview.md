@@ -184,11 +184,18 @@ use a kernel that lifts the limit, to compare the copiers themselves.
 
 With several drives, this copier also removes the host copy that `nogds`
 needs for every byte. With two shards of the 15.2 GB checkpoint on each of
-two drives and two shards per batch, one from each drive, this copier
-loaded it in 1.26 s with 0.08 s of CPU, against 2.67 s and 3.75 s for
-`nogds`, whose reader on main reads one file after another. `ParallelLoader` with
-one shard per batch reads one drive at a time with this copier, because it
-returns a batch only after all of its reads finish.
+two drives and two shards per batch, one from each drive, this copier loaded
+it in 1.26 s with 0.08 s of CPU, against 2.67 s and 3.75 s for `nogds`,
+whose reader on main reads one file after another.
+
+`ParallelLoader` queues the next shard's reads while the current shard is
+consumed, and this copier returns a batch's views while its reads are in
+flight, so with one shard per batch, as vLLM loads, both drives are read at
+once: 1.28 s with 0.07 s of CPU, against 2.24-2.26 s when the copier waited
+for every read of a batch, and 2.63 s for `nogds` on main. Reads of the
+files on one device are issued in order, at most
+`FASTSAFETENSORS_DMABUF_DEVICE_BYTES` (default 512 MiB) at a time, so a
+drive reads one file after another instead of interleaving two.
 
 ### Where the loaded tensors start
 

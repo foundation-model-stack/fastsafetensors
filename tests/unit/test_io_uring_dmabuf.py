@@ -519,3 +519,77 @@ import fastsafetensors.frameworks._torch
 import fastsafetensors.copier.dmabuf
 """
     subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
+
+
+def test_ring_streams_issue_in_order_within_their_depth(tmp_dir):
+    """Reads of one stream are issued in order, at most stream_depth at a
+    time; queueing more never blocks, and waiting for the last read of a
+    stream issues and completes the earlier ones."""
+    block, count = 4096, 12
+    path = os.path.join(tmp_dir, "ring-streams.bin")
+    payload = os.urandom(block * count)
+    with open(path, "wb") as f:
+        f.write(payload)
+    target = os.open(path, os.O_RDONLY)
+    buf = mmap.mmap(-1, block * count)
+    base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    ring = IoUring(entries=16, buffer_slots=2, stream_depth=2)
+    try:
+        slot = ring.register_host(base, block * count)
+        tokens = {"a": [], "b": []}
+        for i in range(count):
+            stream = "a" if i < count // 2 else "b"
+            tokens[stream].append(
+                ring.read_fixed(
+                    target, i * block, slot, base + i * block, block, stream=stream
+                )
+            )
+        # Two of each stream issued, the rest held back in order.
+        assert ring.inflight + ring.pending == 4
+        held = {k: [entry[0] for entry in q] for k, q in ring._streams.items()}
+        assert held == {"a": tokens["a"][2:], "b": tokens["b"][2:]}
+        for stream in ("b", "a"):
+            assert ring.wait(tokens[stream][-1]) == block
+        for user_data in tokens["a"][:-1] + tokens["b"][:-1]:
+            assert ring.wait(user_data) == block
+        assert ring.inflight == 0 and ring.pending == 0 and not ring._streams
+        ring.unregister(slot)
+        assert bytes(buf) == payload
+    finally:
+        ring.close()
+        os.close(target)
+
+
+def test_held_back_reads_are_issued_by_any_call_into_the_ring():
+    """A stream's held-back reads are issued as its earlier reads are
+    collected, also when the caller asks for a read already collected.
+    Each read is from its own pipe, so it completes when the test writes."""
+    import time
+
+    ring, buf, base, slot = _host_ring(entries=8)
+    ring.stream_depth = 1
+    pipes = [os.pipe() for _ in range(4)]
+    try:
+        a1, b1, b2, b3 = [
+            ring.read_fixed(r, 0, slot, base + i * 16, 16, stream=s)
+            for i, ((r, w), s) in enumerate(zip(pipes, "abbb"))
+        ]
+        ring.submit()
+        for i in (0, 1):
+            os.write(pipes[i][1], b"x" * 16)
+        time.sleep(0.05)  # a1 and b1 complete in the kernel
+        assert ring.wait(a1) == 16  # collects a1 and b1, issues b2
+        os.write(pipes[2][1], b"x" * 16)
+        time.sleep(0.05)  # b2 completes in the kernel
+        assert ring.wait(b1) == 16  # already collected: still issues b3
+        assert not ring._streams, "b3 is still held back"
+        os.write(pipes[3][1], b"x" * 16)
+        assert ring.wait(b2) == 16 and ring.wait(b3) == 16
+        ring.poll()
+        assert ring.inflight == 0 and ring.pending == 0
+        ring.unregister(slot)
+    finally:
+        ring.close()
+        for fds in pipes:
+            for fd in fds:
+                os.close(fd)
