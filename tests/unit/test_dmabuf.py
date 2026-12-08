@@ -63,6 +63,80 @@ def test_dmabuf_selects_copier(framework, fstcpp_log):
         loader.close()
 
 
+def _gpu_loader_copier(framework, monkeypatch, dmabuf_runs=True, **kwargs):
+    """The copier a GPU loader asks for, on a host without a GPU."""
+    from fastsafetensors.copier import registry
+    from fastsafetensors.st_types import Device, DeviceType
+
+    monkeypatch.setattr(
+        type(framework),
+        "get_device",
+        lambda self, device, pg: Device(type=DeviceType.CUDA, index=0),
+    )
+    monkeypatch.setitem(
+        registry._copier_init_checks, "dmabuf", lambda device, **kw: dmabuf_runs
+    )
+    seen = {}
+
+    def capture(self, pg, device, copier_type, *args, **kw):
+        seen["copier_type"] = copier_type
+
+    base = SafeTensorsFileLoader.__mro__[1]
+    monkeypatch.setattr(base, "__init__", capture)
+    SafeTensorsFileLoader(
+        SingleGroup(), "cuda:0", framework=framework.get_name(), **kwargs
+    )
+    return seen["copier_type"]
+
+
+@pytest.mark.parametrize("nogds", [False, True])
+def test_dmabuf_selected_by_environment(framework, monkeypatch, nogds):
+    monkeypatch.setenv("FASTSAFETENSORS_USE_DMABUF", "1")
+    assert _gpu_loader_copier(framework, monkeypatch, nogds=nogds) == "dmabuf"
+
+
+@pytest.mark.parametrize("nogds", [False, True])
+def test_environment_leaves_cpu_loads_alone(framework, fstcpp_log, monkeypatch, nogds):
+    """The host-memory path exists for testing; a CPU load keeps its copier."""
+    monkeypatch.setenv("FASTSAFETENSORS_USE_DMABUF", "1")
+    loader = SafeTensorsFileLoader(
+        SingleGroup(), "cpu", nogds=nogds, framework=framework.get_name()
+    )
+    try:
+        assert copier_class_of(loader.copier_constructor) is not DmabufFileCopier
+    finally:
+        loader.close()
+
+
+def test_environment_does_not_override_fgds(framework, monkeypatch):
+    monkeypatch.setenv("FASTSAFETENSORS_USE_DMABUF", "1")
+    seen = {}
+
+    def capture(self, pg, device, copier_type, *args, **kwargs):
+        seen["copier_type"] = copier_type
+
+    base = SafeTensorsFileLoader.__mro__[1]
+    monkeypatch.setattr(base, "__init__", capture)
+    SafeTensorsFileLoader(
+        SingleGroup(), "cpu", use_fgds=True, framework=framework.get_name()
+    )
+    assert seen["copier_type"] == "fgds"
+
+
+@pytest.mark.parametrize("nogds, want", [(False, "gds"), (True, "nogds")])
+def test_environment_keeps_the_callers_choice_when_dmabuf_cannot_run(
+    framework, monkeypatch, nogds, want
+):
+    """Where the dmabuf copier cannot run, a caller that would have used
+    gds still gets gds, not the nogds fallback of the dmabuf copier."""
+    import fastsafetensors.loader as loader_mod
+
+    monkeypatch.setenv("FASTSAFETENSORS_USE_DMABUF", "1")
+    monkeypatch.setattr(loader_mod, "is_unified_memory_system", lambda fw: False)
+    got = _gpu_loader_copier(framework, monkeypatch, dmabuf_runs=False, nogds=nogds)
+    assert got == want
+
+
 def _load_and_compare(framework, path):
     ref = _reference(framework, path)
     loader = SafeTensorsFileLoader(

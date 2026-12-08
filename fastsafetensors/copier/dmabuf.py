@@ -65,6 +65,10 @@ submission path testable without a GPU.
 
 Environment variables:
 
+- ``FASTSAFETENSORS_USE_DMABUF=1``: select this copier for a GPU loader that
+  passes neither ``copier_type`` nor ``use_fgds`` (vLLM's
+  ``--load-format fastsafetensors``, for example), in place of its ``nogds``
+  choice. Where this copier cannot run, that choice stands.
 - ``FASTSAFETENSORS_DMABUF_IO_BYTES``: bytes per ``READ_FIXED`` (default 64 MiB).
 - ``FASTSAFETENSORS_DMABUF_QUEUE_DEPTH``: reads kept in flight (default 128).
 - ``FASTSAFETENSORS_DMABUF_REGISTER_BYTES``: per-registration cap (default
@@ -843,11 +847,11 @@ def _new_ring(queue_depth: int) -> IoUring:
 
 
 def _unavailable(reason: str) -> bool:
-    """Report why the copier cannot run; select_copier then picks nogds."""
+    """Report why the copier cannot run; the loader then uses another."""
     if strict_mode():
         raise RuntimeError(f"dmabuf copier: {reason}")
     warnings.warn(
-        f"dmabuf copier unavailable ({reason}); falling back to nogds",
+        f"dmabuf copier unavailable ({reason})",
         UserWarning,
     )
     return False

@@ -153,6 +153,13 @@ keeps it testable without a GPU. `FASTSAFETENSORS_DMABUF_IO_BYTES` (default
 64 MiB) sizes each read and `FASTSAFETENSORS_DMABUF_QUEUE_DEPTH` (default
 128) bounds the reads in flight.
 
+Engines that build the loader with only a `nogds` choice, such as vLLM's
+`--load-format fastsafetensors`, can select this copier with
+`FASTSAFETENSORS_USE_DMABUF=1`. It applies to a GPU loader whose caller
+passes neither
+`copier_type` nor `use_fgds`, and replaces the caller's `nogds` choice.
+Where the dmabuf copier cannot run, the caller's own choice stands.
+
 ### Speed and CPU time
 
 On one PCIe Gen4 NVMe drive both copiers are limited by the drive. On a
