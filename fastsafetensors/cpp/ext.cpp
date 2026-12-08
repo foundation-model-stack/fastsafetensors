@@ -116,6 +116,7 @@ static inline int munmap(void* addr, size_t /*length*/) {
 #include <atomic>
 #include <deque>
 #include <limits>
+#include <list>
 #include <sys/stat.h>
 #include <thread>
 #include <vector>
@@ -848,10 +849,51 @@ const int gds_device_buffer::memmove(uint64_t _dst_off, uint64_t _src_off, const
 }
 
 
+// Read requests with blocks left to schedule, in one FIFO lane per file
+// system device. take() hands out the next block of the request at the
+// front of the first lane, then moves that lane to the back, so files on
+// different devices are read together. Files on one device stay in
+// submission order: interleaving them would turn one sequential stream
+// into several, which some drives serve markedly slower. Each file's
+// blocks are taken in order, so a file's prefix is read first, as
+// wait_read_prefix expects. A lane is never empty, and moving it to the
+// back relinks a list node rather than allocating.
+template <typename Request>
+class device_lanes {
+public:
+    bool empty() const { return lanes.empty(); }
+
+    void push(const std::shared_ptr<Request> &req) {
+        auto lane = std::find_if(lanes.begin(), lanes.end(),
+                [&req](const auto &l) { return l.front()->device == req->device; });
+        if (lane == lanes.end()) lanes.emplace_back(1, req);
+        else lane->push_back(req);
+    }
+
+    // Take the next block of at most block_size bytes. The lanes must not
+    // be empty.
+    std::shared_ptr<Request> take(int64_t block_size, int64_t &position, int64_t &length) {
+        auto &lane = lanes.front();
+        auto req = lane.front();
+        position = req->next;
+        length = std::min<int64_t>(block_size, req->length - position);
+        req->next += length;
+        if (req->next == req->length) lane.pop_front();
+        if (lane.empty()) lanes.pop_front();
+        else lanes.splice(lanes.end(), lanes, lanes.begin());
+        return req;
+    }
+
+private:
+    std::list<std::deque<std::shared_ptr<Request>>> lanes;
+};
+
 // Persistent workers alternate bounce buffers, draining DMA before slot reuse.
 struct nogds_file_reader::state {
     struct request {
         int fd;
+        // The file system device the file sits on, which selects the lane.
+        int64_t device;
         uintptr_t destination;
         int64_t offset, length, next = 0;
         uint64_t remaining, prefix = 0;
@@ -895,7 +937,7 @@ struct nogds_file_reader::state {
     std::mutex file_mutex;
 #endif
     std::condition_variable ready, done;
-    std::deque<std::shared_ptr<request>> queue;
+    device_lanes<request> lanes;
     std::map<int, std::shared_ptr<request>> requests;
     bool stopping = false;
     int next_id = 1;
@@ -1049,19 +1091,15 @@ struct nogds_file_reader::state {
             int64_t position, length;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                if (queue.empty()) {
+                if (lanes.empty()) {
                     // Finish pending DMA before sleeping, so wait_read can finish.
                     lock.unlock();
                     for (size_t i = 0; i < buffers_per_thread; ++i) drain(i);
                     lock.lock();
                 }
-                ready.wait(lock, [&] { return stopping || !queue.empty(); });
-                if (queue.empty()) break;
-                req = queue.front();
-                position = req->next;
-                length = std::min<int64_t>(block_size, req->length - position);
-                req->next += length;
-                if (req->next == req->length) queue.pop_front();
+                ready.wait(lock, [&] { return stopping || !lanes.empty(); });
+                if (lanes.empty()) break;
+                req = lanes.take(block_size, position, length);
             }
             drain(slot);
             bool failed = false;
@@ -1148,6 +1186,23 @@ nogds_file_reader::nogds_file_reader(bool use_mmap, uint64_t bbuf_size_kb,
         s.workers.emplace_back([&s, i] { s.worker(i); });
 }
 
+// The device holding fd's file: its st_dev, or on Windows, where _fstat64
+// reports 0 for every file, the serial number of its volume. A descriptor
+// that cannot be queried gets a key of its own, so it is read alongside
+// every other file.
+static int64_t file_device(int fd) {
+#ifdef _MSC_VER
+    BY_HANDLE_FILE_INFORMATION info{};
+    HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (handle != INVALID_HANDLE_VALUE && GetFileInformationByHandle(handle, &info))
+        return static_cast<int64_t>(info.dwVolumeSerialNumber);
+#else
+    struct stat info{};
+    if (fstat(fd, &info) == 0) return static_cast<int64_t>(info.st_dev);
+#endif
+    return -1 - static_cast<int64_t>(fd);
+}
+
 const int nogds_file_reader::submit_read(int fd, const gds_device_buffer &dst,
         int64_t offset, int64_t length, uint64_t ptr_off, bool track_progress) {
     if (offset < 0 || length < 0 || offset > std::numeric_limits<int64_t>::max() - length)
@@ -1169,7 +1224,7 @@ const int nogds_file_reader::submit_read(int fd, const gds_device_buffer &dst,
     // Fence after framework allocation: cached storage can have a pending clone.
     state::check(s.fns->cudaDeviceSynchronize());
     auto req = std::make_shared<state::request>();
-    req->fd = fd; req->destination = dst.get_base_address() + ptr_off;
+    req->fd = fd; req->device = file_device(fd); req->destination = dst.get_base_address() + ptr_off;
     req->offset = offset; req->length = length;
     req->remaining = length ? (length - 1) / s.block_size + 1 : 0;
     if (track_progress) req->completed.resize(req->remaining, 0);
@@ -1179,7 +1234,7 @@ const int nogds_file_reader::submit_read(int fd, const gds_device_buffer &dst,
         if (s.next_id == std::numeric_limits<int>::max()) throw std::overflow_error("request id overflow");
         id = s.next_id++;
         s.requests[id] = req;
-        if (length) s.queue.push_back(req);
+        if (length) s.lanes.push(req);
     }
     s.ready.notify_all();
     return id;
@@ -1793,6 +1848,27 @@ static int memcpy_h2d_async(uintptr_t dst, uintptr_t src, size_t size) {
     return static_cast<int>(err);
 }
 
+// For tests: queue reads given as (device, length) pairs, then return the
+// order in which the nogds workers would take their blocks, as (read index,
+// block position) pairs.
+static std::vector<std::pair<size_t, int64_t>> lane_schedule(
+        const std::vector<std::pair<int64_t, int64_t>> &reads, int64_t block_size) {
+    if (block_size <= 0) throw std::invalid_argument("block_size must be positive");
+    struct read { size_t index; int64_t device, length, next; };
+    device_lanes<read> lanes;
+    for (size_t i = 0; i < reads.size(); ++i) {
+        if (reads[i].second < 0) throw std::invalid_argument("negative read length");
+        if (reads[i].second) lanes.push(std::make_shared<read>(read{i, reads[i].first, reads[i].second, 0}));
+    }
+    std::vector<std::pair<size_t, int64_t>> order;
+    while (!lanes.empty()) {
+        int64_t position, length;
+        auto req = lanes.take(block_size, position, length);
+        order.emplace_back(req->index, position);
+    }
+    return order;
+}
+
 PYBIND11_MODULE(__MOD_NAME__, m)
 {
 #ifdef _MSC_VER
@@ -1903,6 +1979,8 @@ PYBIND11_MODULE(__MOD_NAME__, m)
         .def("wait_read_prefix", &nogds_file_reader::wait_read_prefix,
              pybind11::call_guard<pybind11::gil_scoped_release>())
         .def("wait_read", nogds_wait_read);
+    m.def("_lane_schedule", &lane_schedule, pybind11::arg("reads"),
+          pybind11::arg("block_size"));
 
     pybind11::class_<gds_file_handle>(m, "gds_file_handle")
         .def(pybind11::init<std::string, bool, bool>());
