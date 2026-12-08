@@ -4,9 +4,12 @@ import gc
 import itertools
 import json
 import os
+import shutil
 import sys
+import tempfile
 from collections import Counter, OrderedDict
 from contextlib import closing
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import pytest
@@ -2326,6 +2329,99 @@ def test_nogds_multiple_requests_waited_in_reverse_order(tmp_path, target):
     finally:
         del reader
         os.close(fd)
+
+
+def _read_large_then_small(large_dir, small_dir):
+    """Queue a large file, then a small one, on one worker with 4 KiB blocks.
+
+    Returns the last byte of the large file's output as it stood when the
+    small file's read completed. One worker reads the 8192 blocks of the
+    large file, so it is still reading when it completes the small file's
+    block if it took that block in turn, and has finished if it took it
+    last. The test reads one byte right after the wait, which takes far
+    less time than the thousands of block reads left.
+    """
+    import torch
+
+    # The large file takes 8192 blocks.
+    large = bytes(range(256)) * (32 * 4096)
+    small = b"s" * 4096
+    (large_dir / "large").write_bytes(large)
+    (small_dir / "small").write_bytes(small)
+    out_large = torch.full((len(large),), 165, dtype=torch.uint8)
+    out_small = torch.full((len(small),), 165, dtype=torch.uint8)
+    buf_large = fstcpp.gds_device_buffer(out_large.data_ptr(), len(large), False)
+    buf_small = fstcpp.gds_device_buffer(out_small.data_ptr(), len(small), False)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    fd_large = os.open(large_dir / "large", flags)
+    fd_small = os.open(small_dir / "small", flags)
+    reader = fstcpp.nogds_file_reader(False, 8, 1, False, 0)
+    try:
+        req_large = reader.submit_read(fd_large, buf_large, 0, len(large), 0)
+        req_small = reader.submit_read(fd_small, buf_small, 0, len(small), 0)
+        assert reader.wait_read(req_small) == out_small.data_ptr()
+        at_small = int(out_large[-1])
+        assert reader.wait_read(req_large) == out_large.data_ptr()
+        assert out_small.numpy().tobytes() == small
+        assert out_large.numpy().tobytes() == large
+        return at_small
+    finally:
+        del reader
+        os.close(fd_large)
+        os.close(fd_small)
+
+
+def test_nogds_reads_files_on_different_devices_in_turn(tmp_path):
+    other = Path("/dev/shm")
+    if not other.is_dir() or other.stat().st_dev == tmp_path.stat().st_dev:
+        pytest.skip("needs a second file system at /dev/shm")
+    small_dir = Path(tempfile.mkdtemp(dir=other))
+    try:
+        at_small = _read_large_then_small(tmp_path, small_dir)
+    finally:
+        shutil.rmtree(small_dir)
+    assert at_small == 165, "the small file waited for the large one"
+
+
+def test_nogds_reads_files_on_one_device_in_order(tmp_path):
+    at_small = _read_large_then_small(tmp_path, tmp_path)
+    assert at_small != 165, "the small file was read before the large one"
+
+
+@pytest.mark.parametrize("target", ["cpu", "cuda:0"])
+@pytest.mark.parametrize("threads", [1, 3])
+def test_nogds_interleaved_files_and_requests(tmp_path, target, threads):
+    import torch
+
+    if target.startswith("cuda") and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    payloads, fds = [], []
+    for i in range(3):
+        payload = bytes((b + i) % 256 for b in range(256)) * (64 + 37 * i)
+        (tmp_path / f"f{i}").write_bytes(payload)
+        payloads.append(payload)
+        fds.append(os.open(tmp_path / f"f{i}", flags))
+    total = sum(len(p) for p in payloads)
+    output = torch.full((total,), 165, dtype=torch.uint8, device=target)
+    buffer = fstcpp.gds_device_buffer(output.data_ptr(), total, target != "cpu")
+    reader = fstcpp.nogds_file_reader(False, 7, threads, target != "cpu", 0)
+    try:
+        # Each file is read as several requests, submitted file by file.
+        requests, base = [], 0
+        for fd, payload in zip(fds, payloads):
+            for offset in range(0, len(payload), 5000):
+                length = min(5000, len(payload) - offset)
+                req = reader.submit_read(fd, buffer, offset, length, base + offset)
+                requests.append((req, base + offset))
+            base += len(payload)
+        for req, at in reversed(requests):
+            assert reader.wait_read(req) == output.data_ptr() + at
+        assert output.cpu().numpy().tobytes() == b"".join(payloads)
+    finally:
+        del reader
+        for fd in fds:
+            os.close(fd)
 
 
 @pytest.mark.parametrize("size,threads", [(0, 1), (1, 0), (1024, 1025)])
