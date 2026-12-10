@@ -229,14 +229,16 @@ class TestAutoLoaderPipelineCreation:
 class TestPipelineParallelSingleProcess:
     """Test PipelineParallel single-process construction."""
 
-    def test_none_pg_is_treated_as_single_process(self):
+    @pytest.mark.parametrize("device_native", [False, True])
+    def test_none_pg_is_treated_as_single_process(self, device_native):
         loader = MagicMock()
+        loader.copier_class.device_native = device_native
 
         pipeline = PipelineParallel(None, loader, ["a.safetensors", "b.safetensors"])
 
         assert pipeline.weight_files_batches == [["a.safetensors"], ["b.safetensors"]]
         assert pipeline.log_prefix == "PG0"
-        assert pipeline.need_clone is True
+        assert pipeline.need_clone is (not device_native)
 
 
 class TestAutoLoaderConfigDiscovery:

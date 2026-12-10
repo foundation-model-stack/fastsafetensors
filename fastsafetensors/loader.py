@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-import platform
 from typing import (
     Any,
     Callable,
@@ -29,9 +28,9 @@ from .copier import (
     CopierType,
     copier_class_of,
     create_copier_constructor,
+    resolve_copier_type,
     select_copier,
 )
-from .copier.unified import is_unified_memory_system
 from .file_buffer import FilesBufferOnDevice
 from .frameworks import TensorBase, get_framework_op
 from .st_types import Device, DeviceType, DType
@@ -104,11 +103,12 @@ class BaseSafeTensorsFileLoader:
             str, Tuple[Set[str], List[Tuple[int, int]], Optional[int]]
         ] = {}
         kwargs["set_numa"] = set_numa
-        if copier_type != "nogds":
-            self.init_numa(set_numa)
         copier_type = select_copier(
             copier_type, device, framework=self.framework, **kwargs
         )
+        # NUMA lookup is CUDA/HIP-only, and nogds places its own workers and buffers.
+        if device.type in (DeviceType.CUDA, DeviceType.GPU) and copier_type != "nogds":
+            self.init_numa(set_numa)
         self.copier_constructor: CopierConstructFunc = create_copier_constructor(
             copier_type=copier_type,
             device=device,
@@ -123,6 +123,10 @@ class BaseSafeTensorsFileLoader:
         self.copier_class: Type[CopierInterface] = copier_class_of(
             self.copier_constructor
         )
+        if self.copier_class.device_native and self.pg.size() != 1:
+            raise ValueError(
+                "device-native loading requires a single-process loader group"
+            )
 
     def init_numa(self, set_numa: bool = True):
         global gl_set_numa
@@ -172,6 +176,10 @@ class BaseSafeTensorsFileLoader:
     def get_shape(self, tensor_name: str) -> List[int]:
         if self._tensor_filter is not None and not self._tensor_filter(tensor_name):
             raise ValueError(f"get_shape: key {tensor_name} is filtered out")
+        if self.copier_class.device_native:
+            for meta, _ in self.meta.values():
+                if tensor_name in meta.tensors:
+                    return meta.get_shape(tensor_name)
         return self.frames[tensor_name].shape
 
     def set_tensor_filter(self, keep_tensor: Optional[Callable[[str], bool]]) -> None:
@@ -221,6 +229,8 @@ class BaseSafeTensorsFileLoader:
             if self._tensor_slices.pop(tensor_name, None) is not None:
                 self._apply_slices()
             return
+        if self.copier_class.device_native:
+            raise ValueError("set_slice does not support device-native file payloads")
         if not isinstance(selection, slice):
             raise TypeError(f"set_slice: selection must be a slice, got {selection!r}")
         if selection.step not in (None, 1):
@@ -359,6 +369,9 @@ class BaseSafeTensorsFileLoader:
                     f"set_slice: no registered tensor named {unknown}; call "
                     "set_slice with a tensor present in the input files"
                 )
+        device_native = self.copier_class.device_native
+        if device_native and dtype != DType.AUTO:
+            raise ValueError("device-native loading does not support dtype conversion")
         self.framework.set_device(self.device)
 
         if dtype != DType.AUTO:
@@ -428,7 +441,10 @@ class BaseSafeTensorsFileLoader:
                         copier.set_chunk(ranges, kept)
                     elif self._tensor_filter is not None:
                         copier.set_byte_ranges(
-                            meta.select_byte_ranges(self._tensor_filter)
+                            meta.select_byte_ranges(
+                                self._tensor_filter,
+                                merge_gap=copier.tensor_filter_merge_gap,
+                            )
                         )
                 factory.submit_io(
                     use_buf_register,
@@ -509,23 +525,13 @@ class SafeTensorsFileLoader(BaseSafeTensorsFileLoader):
         self.device = self.framework.get_device(device, self.pg)
 
         fstcpp.set_debug_log(debug_log)
-        if copier_type is None:
-            if nogds:
-                if self.device.type != DeviceType.CPU and is_unified_memory_system(
-                    self.framework
-                ):
-                    # When GDS is unavailable, prefer the unified copier on systems
-                    # with shared CPU/GPU memory (e.g., DGX Spark) over the
-                    # bounce-buffer nogds path.
-                    copier_type = "unified"
-                else:
-                    copier_type = "nogds"
-            elif use_fgds:
-                copier_type = "fgds"
-            elif platform.system() == "Windows":
-                copier_type = "dstorage"
-            else:
-                copier_type = "gds"
+        copier_type = resolve_copier_type(
+            self.device,
+            copier_type,
+            nogds=nogds,
+            use_fgds=use_fgds,
+            framework=self.framework,
+        )
         super().__init__(
             pg,
             self.device,

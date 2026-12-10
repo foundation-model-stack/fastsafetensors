@@ -8,12 +8,13 @@ except ImportError as e:
 
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from ..common import SafeTensorsMetadata, SingleGroup
 from ..cpp import cpu_free, cpu_malloc, gds_device_buffer
 from ..st_types import DTYPE_SIZES, Device, DeviceType, DType
 from . import FrameworkOpBase, ProcessGroupBase, TensorBase
+from .torch_runtimes import get_torch_runtime, require_torch_runtime
 
 dtype_convert: Dict[DType, Any] = {
     DType.BOOL: torch.bool,
@@ -111,9 +112,11 @@ class TorchTensor(TensorBase):
     def detach(self) -> "TorchTensor":
         return TorchTensor(self.device, self.dtype, self.real_tensor.detach())
 
-    def view(self, dtype: DType) -> "TorchTensor":
-        t2 = self.real_tensor.view(dtype_convert[dtype])
-        return TorchTensor(self.device, dtype, t2)
+    def view(self, dtype_or_int: Union[DType, int]) -> "TorchTensor":
+        if isinstance(dtype_or_int, DType):
+            t2 = self.real_tensor.view(dtype_convert[dtype_or_int])
+            return TorchTensor(self.device, dtype_or_int, t2)
+        return TorchTensor(self.device, self.dtype, self.real_tensor.view(dtype_or_int))
 
     def __getitem__(self, _val) -> "TorchTensor":
         return TorchTensor(self.device, self.dtype, self.real_tensor[_val])
@@ -258,8 +261,7 @@ class TorchProcessGroup(ProcessGroupBase[TorchTensor]):
 
 class TorchOp(FrameworkOpBase[TorchTensor, TorchProcessGroup]):
     def synchronize_current_stream(self, device: Device) -> None:
-        if device.type == DeviceType.CUDA:
-            torch.cuda.current_stream(device.as_str()).synchronize()
+        require_torch_runtime(device).synchronize_current_stream(device)
 
     @staticmethod
     def _flat_source_run(tensors: List[TorchTensor], sizes: List[int]) -> torch.Tensor:
@@ -318,8 +320,9 @@ class TorchOp(FrameworkOpBase[TorchTensor, TorchProcessGroup]):
         return Device(DeviceType(dev.type), dev.index)
 
     def set_device(self, device: Device) -> None:
-        if device.type != DeviceType.CPU:
-            torch.cuda.set_device(device.as_str())
+        runtime = get_torch_runtime(device)
+        if runtime is not None:
+            runtime.set_device(device)
 
     def alloc_tensor_memory(self, length: int, dev: Device) -> gds_device_buffer:
         if dev.type == DeviceType.CUDA:
@@ -538,8 +541,7 @@ class TorchOp(FrameworkOpBase[TorchTensor, TorchProcessGroup]):
         return tuple(native_slices)
 
     def synchronize(self, device: Device) -> None:
-        if device.type != DeviceType.CPU and torch.cuda.is_available():
-            torch.cuda.synchronize()
+        require_torch_runtime(device).synchronize(device)
 
     def get_global_rank(self) -> int:
         if dist.is_available() and dist.is_initialized():

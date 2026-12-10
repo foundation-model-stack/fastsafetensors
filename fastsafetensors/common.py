@@ -8,7 +8,7 @@ import re
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Protocol, Set, Tuple
 
 from . import cpp as fstcpp
 from .dlpack import from_cuda_buffer
@@ -17,6 +17,11 @@ from .st_types import Device, DType
 
 if TYPE_CHECKING:
     from .allocation import SharedDeviceAllocation
+
+
+class ExtendedTensorMetadata(Protocol):
+    def get_shape(self, name: str) -> Optional[List[int]]:
+        """Return a logical shape, or None if this tensor has no override."""
 
 
 def init_logger(name: str):
@@ -31,6 +36,10 @@ def set_debug():
 
 def is_debug(logger: logging.Logger) -> bool:
     return logger.isEnabledFor(logging.DEBUG)
+
+
+def staging_enabled() -> bool:
+    return os.environ.get("FASTSAFETENSORS_ENABLE_STAGING") == "1"
 
 
 def is_gpu_found():
@@ -404,6 +413,22 @@ class SafeTensorsMetadata:
                 trailing,
                 src,
             )
+        if staging_enabled():
+            from .staging.metadata_ext import parse_extended_metadata
+
+            self.metadata_ext: Optional[ExtendedTensorMetadata] = (
+                parse_extended_metadata(self)
+            )
+
+    def get_shape(self, tensor_name: str) -> List[int]:
+        """Return the logical shape without materializing the tensor."""
+        frame = self.tensors[tensor_name]
+        metadata_ext = getattr(self, "metadata_ext", None)
+        if metadata_ext is not None:
+            shape = metadata_ext.get_shape(tensor_name)
+            if shape is not None:
+                return shape
+        return frame.shape
 
     @classmethod
     def from_buffer(

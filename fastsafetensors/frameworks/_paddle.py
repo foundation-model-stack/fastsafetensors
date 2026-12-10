@@ -12,7 +12,7 @@ except ImportError as e:
 
 from dataclasses import dataclass
 from math import prod
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from ..common import SingleGroup
 from ..cpp import cpu_free, cpu_malloc, gds_device_buffer, gpu_free, gpu_malloc
@@ -111,9 +111,13 @@ class PaddleTensor(TensorBase):
     def detach(self) -> "PaddleTensor":
         return PaddleTensor(self.device, self.dtype, self.real_tensor.detach())
 
-    def view(self, dtype: DType) -> "PaddleTensor":
-        t2 = self.real_tensor.view(dtype_convert[dtype])
-        return PaddleTensor(self.device, dtype, t2)
+    def view(self, dtype_or_int: Union[DType, int]) -> "PaddleTensor":
+        if isinstance(dtype_or_int, DType):
+            t2 = self.real_tensor.view(dtype_convert[dtype_or_int])
+            return PaddleTensor(self.device, dtype_or_int, t2)
+        return PaddleTensor(
+            self.device, self.dtype, self.real_tensor.view([dtype_or_int])
+        )
 
     def __getitem__(self, _val) -> "PaddleTensor":
         return PaddleTensor(self.device, self.dtype, self.real_tensor[_val])

@@ -9,6 +9,7 @@ class DeviceType(Enum):
     CPU = "cpu"
     CUDA = "cuda"
     GPU = "gpu"
+    SPYRE = "spyre"
 
 
 @dataclass(frozen=True)
