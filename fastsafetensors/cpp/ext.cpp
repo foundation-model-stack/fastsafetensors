@@ -852,6 +852,8 @@ const int gds_device_buffer::memmove(uint64_t _dst_off, uint64_t _src_off, const
 struct nogds_file_reader::state {
     struct request {
         int fd;
+        // The file system device the file sits on, which selects the lane.
+        int64_t device;
         uintptr_t destination;
         int64_t offset, length, next = 0;
         uint64_t remaining, prefix = 0;
@@ -895,7 +897,14 @@ struct nogds_file_reader::state {
     std::mutex file_mutex;
 #endif
     std::condition_variable ready, done;
-    std::deque<std::shared_ptr<request>> queue;
+    // Requests with blocks left to schedule: one FIFO lane per file system
+    // device, never empty. Workers take one block at a time from the lanes
+    // in turn, so files on different drives are read together. Files on one
+    // device stay in submission order: interleaving them would turn one
+    // sequential stream into several, which some drives serve markedly
+    // slower. Each file's blocks are still taken in order, so a file's
+    // prefix is read first, as wait_read_prefix expects.
+    std::deque<std::deque<std::shared_ptr<request>>> lanes;
     std::map<int, std::shared_ptr<request>> requests;
     bool stopping = false;
     int next_id = 1;
@@ -1049,19 +1058,22 @@ struct nogds_file_reader::state {
             int64_t position, length;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                if (queue.empty()) {
+                if (lanes.empty()) {
                     // Finish pending DMA before sleeping, so wait_read can finish.
                     lock.unlock();
                     for (size_t i = 0; i < buffers_per_thread; ++i) drain(i);
                     lock.lock();
                 }
-                ready.wait(lock, [&] { return stopping || !queue.empty(); });
-                if (queue.empty()) break;
-                req = queue.front();
+                ready.wait(lock, [&] { return stopping || !lanes.empty(); });
+                if (lanes.empty()) break;
+                auto lane = std::move(lanes.front());
+                lanes.pop_front();
+                req = lane.front();
                 position = req->next;
                 length = std::min<int64_t>(block_size, req->length - position);
                 req->next += length;
-                if (req->next == req->length) queue.pop_front();
+                if (req->next == req->length) lane.pop_front();
+                if (!lane.empty()) lanes.push_back(std::move(lane));
             }
             drain(slot);
             bool failed = false;
@@ -1148,6 +1160,19 @@ nogds_file_reader::nogds_file_reader(bool use_mmap, uint64_t bbuf_size_kb,
         s.workers.emplace_back([&s, i] { s.worker(i); });
 }
 
+// The device holding fd's file. A descriptor that cannot be queried gets a
+// key of its own, so it is read alongside every other file.
+static int64_t file_device(int fd) {
+#ifdef _MSC_VER
+    struct _stat64 info{};
+    if (_fstat64(fd, &info) == 0) return static_cast<int64_t>(info.st_dev);
+#else
+    struct stat info{};
+    if (fstat(fd, &info) == 0) return static_cast<int64_t>(info.st_dev);
+#endif
+    return -1 - static_cast<int64_t>(fd);
+}
+
 const int nogds_file_reader::submit_read(int fd, const gds_device_buffer &dst,
         int64_t offset, int64_t length, uint64_t ptr_off, bool track_progress) {
     if (offset < 0 || length < 0 || offset > std::numeric_limits<int64_t>::max() - length)
@@ -1169,7 +1194,7 @@ const int nogds_file_reader::submit_read(int fd, const gds_device_buffer &dst,
     // Fence after framework allocation: cached storage can have a pending clone.
     state::check(s.fns->cudaDeviceSynchronize());
     auto req = std::make_shared<state::request>();
-    req->fd = fd; req->destination = dst.get_base_address() + ptr_off;
+    req->fd = fd; req->device = file_device(fd); req->destination = dst.get_base_address() + ptr_off;
     req->offset = offset; req->length = length;
     req->remaining = length ? (length - 1) / s.block_size + 1 : 0;
     if (track_progress) req->completed.resize(req->remaining, 0);
@@ -1179,7 +1204,12 @@ const int nogds_file_reader::submit_read(int fd, const gds_device_buffer &dst,
         if (s.next_id == std::numeric_limits<int>::max()) throw std::overflow_error("request id overflow");
         id = s.next_id++;
         s.requests[id] = req;
-        if (length) s.queue.push_back(req);
+        if (length) {
+            auto lane = std::find_if(s.lanes.begin(), s.lanes.end(),
+                    [&req](const auto &l) { return l.front()->device == req->device; });
+            if (lane == s.lanes.end()) s.lanes.emplace_back(1, req);
+            else lane->push_back(req);
+        }
     }
     s.ready.notify_all();
     return id;
