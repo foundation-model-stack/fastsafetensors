@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import os
 import platform
 from typing import (
     Any,
@@ -29,6 +30,7 @@ from .copier import (
     CopierType,
     copier_class_of,
     create_copier_constructor,
+    load_and_init_and_check_copier,
     select_copier,
 )
 from .copier.unified import is_unified_memory_system
@@ -478,6 +480,14 @@ class SafeTensorsFileLoader(BaseSafeTensorsFileLoader):
         max_threads (int): maximum number of threads for memory copies.
         nogds (bool): if True, trun off GDS and fallback to pread with bounce buffer.
         debug_log (bool): enable debug logs.
+        copier_type (Optional[str]): a registered copier name, such as
+            ``"dmabuf"`` for io_uring DMA-BUF reads straight into device
+            memory (Linux; see docs/overview.md for the kernel, file system
+            and GPU requirements). Takes precedence over ``nogds`` and
+            ``use_fgds``. ``FASTSAFETENSORS_USE_DMABUF=1`` selects
+            ``"dmabuf"`` for a GPU loader that passes neither ``copier_type``
+            nor ``use_fgds``, in place of that caller's ``nogds`` choice;
+            where the dmabuf copier cannot run, that choice stands.
 
     Examples:
         >> from fastsafetensors import SafeTensorsFileLoader
@@ -509,6 +519,19 @@ class SafeTensorsFileLoader(BaseSafeTensorsFileLoader):
         self.device = self.framework.get_device(device, self.pg)
 
         fstcpp.set_debug_log(debug_log)
+        # Engines such as vLLM construct the loader with only ``nogds``; the
+        # variable lets an operator pick the dmabuf copier without changing
+        # the engine. Where it cannot run, the caller's own choice stands.
+        if (
+            copier_type is None
+            and not use_fgds
+            and self.device.type != DeviceType.CPU
+            and os.environ.get("FASTSAFETENSORS_USE_DMABUF", "0") == "1"
+            and load_and_init_and_check_copier(
+                "dmabuf", self.device, framework=self.framework, **kwargs
+            )
+        ):
+            copier_type = "dmabuf"
         if copier_type is None:
             if nogds:
                 if self.device.type != DeviceType.CPU and is_unified_memory_system(

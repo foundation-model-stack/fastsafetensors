@@ -84,6 +84,176 @@ any filesystem. Local filesystems keep no per-page lock context and keep the
 previous defaults. The descriptors apply when the nogds copier does not use
 mmap and are not available on Windows.
 
+## DMA-BUF copier (io_uring)
+
+The DMA-BUF copier reads a checkpoint from NVMe straight into GPU memory
+without a host bounce buffer and without cuFile. It allocates the device
+memory for a shard, exports it as a DMA-BUF (the Linux handle for sharing a
+device buffer between drivers), registers that DMA-BUF with io_uring as a
+fixed buffer bound to the checkpoint's file descriptor, and issues
+`IORING_OP_READ_FIXED` for the 4 KiB-aligned superset of the tensor data. The
+NVMe controller then writes into GPU memory directly, and tensors are views
+into that memory as with the `gds` copier. Compared with `nogds`, which reads
+into pinned host memory and then copies to the GPU, no payload byte crosses
+host memory.
+
+Select it with `copier_type="dmabuf"` on `SafeTensorsFileLoader`,
+`ParallelLoader` or `fastsafe_open`, or with `copier_type: dmabuf` in the
+loader config.
+
+It needs:
+
+- a kernel with io_uring DMA-BUF registered buffers, the series queued for
+  Linux 7.4. That series supports raw block devices on PCIe NVMe. Reading
+  XFS files also needs the
+  [XFS RFC](https://lore.kernel.org/all/20261016091919.971295-1-anuj1072538@gmail.com/).
+  ext4 support is only in the
+  [2026-10-30-dmabuf-on-axboe-for-7.4](https://git.kernel.org/pub/scm/linux/kernel/git/mcgrof/linux.git/log/?h=2026-10-30-dmabuf-on-axboe-for-7.4)
+  test branch, which has the series, the XFS RFC, ext4 support and other
+  DMA-BUF patches. The file must accept `O_DIRECT`;
+- a GPU whose driver can export device memory as a DMA-BUF:
+  `hsa_amd_portable_export_dmabuf` on ROCm, or `cuMemGetHandleForAddressRange`
+  on an NVIDIA GPU that reports `CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED`.
+
+**GeForce GPUs and GPUs older than Turing cannot use this copier.**
+On GeForce GPUs the driver reports
+`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED = 0`, even with the open kernel
+modules and resizable BAR enabled, and `cuMemGetHandleForAddressRange`
+returns `CUDA_ERROR_NOT_SUPPORTED` (801). This was seen on an RTX 4090 and an
+RTX 3050 Laptop GPU. The copier reads the attribute when the loader is
+built, so on such a GPU the loader selects `nogds` at once and the warning
+gives that reason. GPUs older than Turing have no open kernel module
+support, and a Tesla V100S on the 580 driver also reports 0. An A100 with
+the open kernel modules reports the attribute and loads through this copier.
+
+**An unsupported file system is refused at registration, not at read
+time.** The kernel sets up DMA-BUF I/O for the file when the buffer is
+registered with io_uring. A checkpoint on a file system or block device
+without DMA-BUF I/O support, NFS for example, is refused there with
+`EOPNOTSUPP`. The copier then reads that file with `nogds` before it issues
+any read, so one loader can mix supported and unsupported files. A read can still fail later: the ext4 support under
+review returns `EOPNOTSUPP` for a read of a hole in a sparse file, and the
+load then fails with a message that names the error.
+
+The kernel limits the size of each registered DMA-BUF, and the ROCm exporter
+exports the whole driver allocation that contains a pointer, so a shard is
+loaded into pieces, each its own runtime allocation of at most the
+registration size. The default, 4 GiB - 2 MiB, loads a typical shard as one
+piece. `FASTSAFETENSORS_DMABUF_REGISTER_BYTES` sets another size; early
+revisions of the kernel series need 1 GiB. A tensor larger than the registration size is read
+through staging allocations and copied device to device, the only
+device-side copy this path makes.
+
+When the platform, the GPU, io_uring or the kernel's DMA-BUF registration
+cannot be used, the loader selects `nogds` when it is built and warns with
+the reason. When the export, the registration or the file setup is refused
+for one file, the copier reads that file with `nogds` and warns once.
+`FASTSAFETENSORS_DMABUF_STRICT=1` turns both into errors. On a CPU device the same copier registers host memory, which
+keeps it testable without a GPU. `FASTSAFETENSORS_DMABUF_IO_BYTES` (default
+64 MiB) sizes each read and `FASTSAFETENSORS_DMABUF_QUEUE_DEPTH` (default
+128) bounds the reads in flight.
+
+Engines that build the loader with only a `nogds` choice, such as vLLM's
+`--load-format fastsafetensors`, can select this copier with
+`FASTSAFETENSORS_USE_DMABUF=1`. It applies to a GPU loader whose caller
+passes neither
+`copier_type` nor `use_fgds`, and replaces the caller's `nogds` choice.
+Where the dmabuf copier cannot run, the caller's own choice stands.
+
+### Speed and CPU time
+
+On one PCIe Gen4 NVMe drive both copiers are limited by the drive. On a
+Radeon Pro W7900 with XFS, loading a 15.2 GB checkpoint the way vLLM loads
+it took 2.10-2.19 s with `nogds` and 2.11-2.14 s with this copier, and a
+27.1 GB checkpoint took 3.72-3.76 s and 3.75-3.76 s. The difference is in
+CPU time: for the 27.1 GB load, `nogds` used 2.92-3.35 s of CPU and this
+copier 0.23 s, because no byte is copied through host memory. On an NVIDIA
+A100 with a PCIe 3.0 drive whose commands are limited to 128 KiB, the
+15.2 GB checkpoint took 4.56 s with `nogds` and 4.98 s with this copier,
+with 2.59 s and 0.51 s of CPU.
+
+When you compare the two, check the IOMMU. In translating mode, nvme-pci
+limits an ordinary read command to the IOMMU's optimal mapping size, often
+128 KiB, while a DMA-BUF read uses the mapping made at registration and
+gets the drive's full command size. With that 128 KiB limit in place, on
+the same host, drive and kernel as above, this copier loaded the 15.2 GB
+checkpoint 7-8% faster than `nogds`; with the limit lifted on the same boot,
+the two took the same time, so the whole difference came from the command
+size. Boot with `iommu.passthrough=1`, or
+use a kernel that lifts the limit, to compare the copiers themselves.
+
+With several drives, this copier also removes the host copy that `nogds`
+needs for every byte. With two shards of the 15.2 GB checkpoint on each of
+two drives and two shards per batch, one from each drive, this copier loaded
+it in 1.26 s with 0.08 s of CPU, against 2.67 s and 3.75 s for `nogds`,
+whose reader on main reads one file after another.
+
+`ParallelLoader` queues the next shard's reads while the current shard is
+consumed, and this copier returns a batch's views while its reads are in
+flight, so with one shard per batch, as vLLM loads, both drives are read at
+once: 1.28 s with 0.07 s of CPU, against 2.24-2.26 s when the copier waited
+for every read of a batch, and 2.63 s for `nogds` on main. Reads of the
+files on one device are issued in order, at most
+`FASTSAFETENSORS_DMABUF_DEVICE_BYTES` (default 512 MiB) at a time, so a
+drive reads one file after another instead of interleaving two.
+
+### Where the loaded tensors start
+
+O_DIRECT and NVMe DMA need the file offset and the destination address of
+each read to agree modulo 4 KiB, so the copier places file byte `x` at a
+device address congruent to `x` modulo 4096. Each tensor therefore sits at
+the same position within a page as in the file. The safetensors library
+pads the header to a multiple of 8 bytes, so the data is 8-byte aligned, as
+it is when the file is mapped with mmap, but for many checkpoints it starts
+at, for example, byte 280 of a page, which is not 16-byte aligned. The
+`nogds` copier instead copies the data section to the start of its own
+allocation, and the `gds` copier moves it to 16 bytes.
+
+The dmabuf copier moves nothing by default, because the right alignment
+depends on what the caller does with the tensors:
+
+| Caller | Setting | Why |
+|---|---|---|
+| An engine that copies each tensor into its own parameters: vLLM's `--load-format fastsafetensors`, and other engines that load through `load_weights` | default (no move) | The engine's parameters are fresh, aligned allocations; the source alignment does not matter, and a move only adds a device copy |
+| A loader that computes on the loaded tensors in place, such as a mixture-of-experts (MoE) server that swaps expert weights without a second copy | data section packed at 4096 bytes; otherwise `align=4096` | Fused kernels can run much slower on data that is not page-aligned |
+| A caller that needs the `gds` contract | `FASTSAFETENSORS_DMABUF_ALIGN=16` | Same placement as the `gds` copier |
+
+Measured on a Radeon Pro W7900 with a 25.3 GiB BF16 checkpoint (11 shards,
+four with data at 8 modulo 16), loaded the way vLLM loads it
+(`ParallelLoader`, copy into preallocated parameters, cold page cache,
+medians of three loads in each of two runs):
+
+| Alignment | dmabuf load time | Cost of the move |
+|---|---|---|
+| 1, the default | 3.942 / 3.966 s | none |
+| 16 | 3.995 / 4.049 s | +53 / +83 ms |
+| 4096 | 4.171 / 4.134 s | +229 / +168 ms |
+
+And a fused MoE Triton kernel at 1,024 tokens on a 384 MiB expert layer
+used in place after the load:
+
+| Data section starts at | Alignment | Bytes moved | Kernel time |
+|---|---|---|---|
+| byte 280 of a page | 1 | 0 | 4.81 ms |
+| byte 280 of a page | 16 | 384 MiB | 3.11 ms |
+| byte 280 of a page | 4096 | 384 MiB | 2.26 ms |
+| byte 0 of a page (packed) | any | 0 | 2.25-2.26 ms |
+| (a fresh copy of the same weights) | | | 2.26-2.27 ms |
+
+So 16 bytes recovers only part of the kernel slowdown, while a page-aligned
+data section matches a fresh allocation. The cheapest page-aligned layout
+is a file written with its header padded so that the data section starts at
+a multiple of 4096, as `save_sharded(..., header_align=4096)` writes it: then
+nothing moves at any setting. A caller that uses
+tensors in place should still ask for 4096, so that a file that is not
+padded is moved (6-8 ms per GB, from the 4096 row above) rather than
+silently used slowly.
+
+A loader's copiers take the alignment from `FASTSAFETENSORS_DMABUF_ALIGN`
+(a power of two from 1 to 4096). Code that builds a `DmabufFileCopier`
+itself can pass `align` or call `set_align(4096)` before `wait_io`.
+`wait_io(noalign=True)` skips the move whatever the setting.
+
 On Linux with libnuma and known GPU NUMA topology, `set_numa=True` places
 nogds workers on the GPU's CPU node and prefers that node for their memory.
 Pinned host buffers are allocated on a separate thread with the same policy,
