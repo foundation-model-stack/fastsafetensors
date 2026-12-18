@@ -186,6 +186,39 @@ def _normalize_windows_dll_path(path: str, source: str) -> str:
     return normalized
 
 
+def _mapped_cudart_path(major: str = "") -> str:
+    """Return the CUDA runtime this process has already mapped, or "".
+
+    pip wheels ship only versioned runtimes (libcudart.so.12, .13) and no
+    unversioned libcudart.so, so opening the bare name fails in an
+    environment without a CUDA toolkit. The framework has already loaded
+    its runtime; opening that exact file reuses the same library.
+
+    A process can map runtimes of several major versions, for example
+    when another extension brings its own. With ``major`` set, return
+    only a runtime of that major version, the one the framework reports.
+    """
+    try:
+        with open("/proc/self/maps") as maps:
+            for line in maps:
+                fields = line.split(maxsplit=5)
+                if len(fields) < 6:
+                    continue
+                path = fields[5].strip()
+                name = os.path.basename(path)
+                if not name.startswith("libcudart.so"):
+                    continue
+                versioned = f"libcudart.so.{major}"
+                if major and not (
+                    name == versioned or name.startswith(versioned + ".")
+                ):
+                    continue
+                return path
+    except OSError:
+        pass
+    return ""
+
+
 def resolve_runtime_lib_name(framework=None) -> str:
     """Resolve the GPU runtime library to dlopen for the current platform.
 
@@ -208,7 +241,8 @@ def resolve_runtime_lib_name(framework=None) -> str:
     if vendor == "hip":
         return "libamdhip64.so"
     if vendor == "cuda":
-        return "libcudart.so"
+        major = ver.split("-", 1)[1].split(".", 1)[0]
+        return _mapped_cudart_path(major) or "libcudart.so"
     return ""
 
 

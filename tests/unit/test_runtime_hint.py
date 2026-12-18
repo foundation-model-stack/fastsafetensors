@@ -41,10 +41,82 @@ def test_hip_framework_selects_amdhip():
     )
 
 
-def test_cuda_framework_selects_cudart():
+def test_cuda_framework_selects_cudart(monkeypatch):
+    monkeypatch.setattr(common, "_mapped_cudart_path", lambda major: "")
     assert (
         common.resolve_runtime_lib_name(_FakeFramework("cuda-12.1")) == "libcudart.so"
     )
+
+
+def test_cuda_framework_prefers_the_mapped_runtime(monkeypatch):
+    path = "/venv/lib/python3.12/site-packages/nvidia/cuda_runtime/lib/libcudart.so.12"
+    majors = []
+    monkeypatch.setattr(
+        common, "_mapped_cudart_path", lambda major: majors.append(major) or path
+    )
+    assert common.resolve_runtime_lib_name(_FakeFramework("cuda-12.6")) == path
+    assert majors == ["12"]
+
+
+def _fake_maps(monkeypatch, lines):
+    import builtins
+    import io
+
+    real_open = builtins.open
+
+    def fake_open(name, *args, **kwargs):
+        if name == "/proc/self/maps":
+            return io.StringIO("".join(lines))
+        return real_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+
+def test_mapped_cudart_path_reads_process_maps(monkeypatch):
+    _fake_maps(
+        monkeypatch,
+        [
+            "7f00-7f10 r--p 00000000 08:01 11 /usr/lib/x86_64-linux-gnu/libc.so.6\n",
+            "7f10-7f20 r-xp 00000000 08:01 12\n",
+            "7f20-7f30 r--p 00000000 08:01 13 /opt/a b/nvidia/lib/libcudart.so.12\n",
+        ],
+    )
+    assert common._mapped_cudart_path() == "/opt/a b/nvidia/lib/libcudart.so.12"
+
+
+def test_mapped_cudart_path_takes_the_framework_major(monkeypatch):
+    _fake_maps(
+        monkeypatch,
+        [
+            "7f00-7f10 r--p 00000000 08:01 11 /venv/cu13/lib/libcudart.so.13\n",
+            "7f10-7f20 r--p 00000000 08:01 12 /venv/cu12/lib/libcudart.so.12.6.77\n",
+        ],
+    )
+    assert common._mapped_cudart_path("12") == "/venv/cu12/lib/libcudart.so.12.6.77"
+    assert common._mapped_cudart_path("13") == "/venv/cu13/lib/libcudart.so.13"
+    assert common._mapped_cudart_path("11") == ""
+
+
+def test_mapped_cudart_path_without_runtime(monkeypatch):
+    _fake_maps(monkeypatch, ["7f00-7f10 r--p 00000000 08:01 11 /lib/libc.so.6\n"])
+    assert common._mapped_cudart_path() == ""
+
+
+@pytest.mark.parametrize(
+    "lib, is_hip",
+    [
+        ("libamdhip64.so", True),
+        ("/opt/rocm/lib/libamdhip64.so.6", True),
+        ("C:\\ROCm\\bin\\amdhip64_6.dll", True),
+        ("libcudart.so", False),
+        ("/opt/shipyard/venv/lib/libcudart.so.12", False),
+        ("C:\\shipyard\\cudart64_12.dll", False),
+    ],
+)
+def test_runtime_is_classified_by_file_name(lib, is_hip):
+    from fastsafetensors import cpp
+
+    assert cpp._runtime_is_hip(lib) is is_hip
 
 
 @pytest.mark.parametrize("ver", ["", "weird", "rocm-7.0"])
