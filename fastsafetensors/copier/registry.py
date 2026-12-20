@@ -125,7 +125,7 @@ def select_copier(copier_type: CopierType, device: Device, **kwargs) -> CopierTy
             copier_type = "unified"
         else:
             copier_type = "nogds"
-    elif copier_type in ("fgds", "dstorage"):
+    elif copier_type in ("fgds", "dstorage", "dmabuf"):
         copier_type = "nogds"
     else:
         raise RuntimeError(f"Copier '{copier_type}' is unavailable")
