@@ -326,6 +326,14 @@ static bool load_gpu_lib(const std::string& lib_name, bool is_hip, bool init_log
     return true;
 }
 
+// Classify a runtime library by its file name, not its directories: a
+// CUDA runtime under /opt/shipyard/ is not a HIP one.
+static bool runtime_is_hip(const std::string& lib) {
+    const size_t slash = lib.find_last_of("/\\");
+    const size_t start = slash == std::string::npos ? 0 : slash + 1;
+    return lib.find("hip", start) != std::string::npos;
+}
+
 static void load_library_functions(const std::string& cudart_override = "") {
 #ifdef _MSC_VER
     const char* numaLib = nullptr;  // NUMA not available on Windows
@@ -359,7 +367,7 @@ static void load_library_functions(const std::string& cudart_override = "") {
 
     if (!cudart_override.empty()) {
         // Caller specified exact library — detect platform from name
-        bool is_hip = cudart_override.find("hip") != std::string::npos;
+        bool is_hip = runtime_is_hip(cudart_override);
         load_gpu_lib(cudart_override, is_hip, init_log, mode);
     } else {
         // Universal detection: try CUDA first, then ROCm
@@ -1981,6 +1989,7 @@ PYBIND11_MODULE(__MOD_NAME__, m)
         .def("wait_read", nogds_wait_read);
     m.def("_lane_schedule", &lane_schedule, pybind11::arg("reads"),
           pybind11::arg("block_size"));
+    m.def("_runtime_is_hip", &runtime_is_hip, pybind11::arg("lib"));
 
     pybind11::class_<gds_file_handle>(m, "gds_file_handle")
         .def(pybind11::init<std::string, bool, bool>());
